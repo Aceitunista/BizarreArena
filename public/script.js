@@ -1,0 +1,924 @@
+'use strict';
+/*
+==============================================================================
+ARENA 1v1 LAN — Cliente
+==============================================================================
+  · HOST      (quien crea la sala): ejecuta la simulación completa (ArenaSim) a
+              60 ticks fijos, y envía el estado al invitado.
+  · INVITADO  (quien se une):       solo manda sus inputs y dibuja el estado
+              que recibe del host. Nunca calcula física → no hay desincronización.
+  · Las DOS pantallas dibujan con el mismo código (interpolando snapshots) y
+    las naves empujan un fluido WebGL local (FluidFX) al moverse.
+==============================================================================
+*/
+
+const esMobil = window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+const $ = id => document.getElementById(id);
+
+/*
+==============================================================================
+AUDIO — pool de instancias pre-cargadas para evitar lag de instanciación
+==============================================================================
+*/
+function crearPool(src, size, vol = 1) {
+  const pool = Array.from({ length: size }, () => {
+    const a = new Audio(src);
+    a.volume = vol;
+    a.preload = 'auto';
+    return a;
+  });
+  let idx = 0;
+  return () => {
+    const a = pool[idx % size];
+    idx++;
+    a.currentTime = 0;
+    a.play().catch(() => {});
+  };
+}
+
+// En móvil la propulsión se silencia: suena cada ~80ms por nave → muy costoso
+const reproducirPropulsion = esMobil ? () => {} : crearPool('explosion.wav', 3, 0.1);
+const reproducirSonido     = crearPool('explosion.wav', 4, 0.6);
+const reproducirDisparo    = crearPool('missile_launcher.wav', 3, 1.0);
+const reproducirRecolect   = crearPool('coin_recolect_s.wav', 2, 1.0);
+function reproducirMusica() { new Audio('musica.wav').play().catch(() => {}); }
+
+/*
+==============================================================================
+CONSTANTES (vienen del núcleo compartido: arena-core.js)
+==============================================================================
+*/
+const { CONST, STATS_BASE, DT_MS, ArenaSim, BufferSnapshots } = ArenaCore;
+const { ARENA_W, ARENA_H, RADIO, ITEM_RADIO } = CONST;
+
+/*
+==============================================================================
+SKINS — para cambiar las naves después, edita SOLO este arreglo.
+  color: tono con el que esa nave tiñe el fluido al moverse
+  disparoTam: (opcional, 80 por defecto) lado mayor del sprite del proyectil en px; conserva su proporción
+  stats: (opcional) lo que no pongas toma el valor de STATS_BASE (arena-core.js)
+     velocidad  → px por tick al moverse (4.5 ≈ 270 px/s)
+     velDisparo → px por tick del proyectil
+     cadencia   → ms mínimos entre disparos (menos = dispara más rápido)
+     vida       → corazones
+     danio      → corazones que quita cada proyectil
+  La nave se elige en el lobby; la simulación usa estos stats en el HOST.
+==============================================================================
+*/
+const skins = [
+  // Atom — fusil: equilibrada (stats = los de STATS_BASE)
+  { nombre: 'Atom',       nave: 'riffle_ship.png', destruida: 'riffle_ship_d.png', fuego: 'destello.png',       disparo: 'bullet.png', color: '#ff9a1f', disparoTam: 80,
+    stats: { velocidad: 4.5, velDisparo: 12, cadencia: 200, vida: 3, danio: 1 } },
+  // Prototype — láser: ágil y proyectil rapidísimo, pero frágil
+  { nombre: 'Prototype',  nave: 'laser_ship.png',  destruida: 'laser_ship_d.png',  fuego: 'destello_verde.png', disparo: 'laser.png',  color: '#6200ff', disparoTam: 80,
+    stats: { velocidad: 5.6, velDisparo: 18, cadencia: 140, vida: 2, danio: 1 } },
+  // Toxic Worm — cohete: lenta y resistente, proyectil lento pero pega doble
+  { nombre: 'Toxic Worm', nave: 'rocket_ship.png', destruida: 'rocket_ship_d.png', fuego: 'destello_rosa.png',  disparo: 'rocket.png', color: '#ff4fa8', disparoTam: 80,
+    stats: { velocidad: 3.6, velDisparo: 8,  cadencia: 600, vida: 4, danio: 2 } },
+];
+
+/*
+==============================================================================
+ESCALA DE LA ARENA (se mantiene 16:9, con bandas si la ventana es distinta)
+==============================================================================
+*/
+const arenaEl = $('arena');
+let escalaArena = 1;
+
+// Tamaño del viewport VISIBLE. En celular window.innerHeight / 100vh cambian cuando
+// la barra del navegador se muestra u oculta, y no siempre coinciden con el
+// contenedor de los elementos position:fixed. documentElement.clientWidth/Height sí.
+function tamViewport() {
+  const d = document.documentElement;
+  return { w: d.clientWidth || window.innerWidth, h: d.clientHeight || window.innerHeight };
+}
+
+function ajustarArena() {
+  const { w, h } = tamViewport();
+  escalaArena = Math.min(w / ARENA_W, h / ARENA_H);
+  arenaEl.style.transform = `translate(-50%, -50%) scale(${escalaArena})`;
+}
+window.addEventListener('resize', ajustarArena);
+window.addEventListener('orientationchange', () => {
+  // al rotar el celular, el tamaño nuevo tarda unos ms en estar disponible
+  [0, 150, 400].forEach(ms => setTimeout(ajustarArena, ms));
+});
+if (window.visualViewport) window.visualViewport.addEventListener('resize', ajustarArena);
+if (window.ResizeObserver) new ResizeObserver(ajustarArena).observe(document.documentElement);
+ajustarArena();
+
+// Coordenadas lógicas de la arena → píxeles de la ventana (para el fluido)
+function arenaAPantalla(x, y) {
+  const { w, h } = tamViewport();
+  return {
+    x: w / 2 + (x - ARENA_W / 2) * escalaArena,
+    y: h / 2 + (y - ARENA_H / 2) * escalaArena,
+  };
+}
+
+/*
+==============================================================================
+JUGADORES (solo la parte visual; la física vive en ArenaSim)
+==============================================================================
+*/
+function crearJugador(id, containerId) {
+  const container = $(containerId);
+  return {
+    id,
+    container,
+    fuego:     container.querySelector('.fuego'),
+    coheteImg: container.querySelector('.cohete'),
+    x: null, y: null, angulo: 0,
+    hp: 0,
+    hpMax: 0,
+    skinActual: -1,
+    ultimoSonido: 0,
+    _destruida: false,
+  };
+}
+const jugadores = [crearJugador(1, 'nave-p1'), crearJugador(2, 'nave-p2')];
+
+function aplicarSkin(jugador, indice) {
+  const skin = skins[indice] || skins[0];
+  jugador.coheteImg.src = skin.nave;
+  jugador.fuego.src     = skin.fuego;
+  jugador.skinActual    = indice;
+}
+
+/*
+==============================================================================
+ESTADO DE LA PARTIDA
+==============================================================================
+*/
+// Si socket.io no cargó (p. ej. se abrió el HTML como archivo) → mensaje claro
+const socket = (typeof io !== 'undefined')
+  ? io()                                   // mismo origen: el servidor que sirvió la página
+  : { on() {}, emit() {}, volatile: { emit() {} } };
+if (typeof io === 'undefined') {
+  $('status-text').textContent = '⚠ Abre la página desde el servidor (http://IP:3000), no como archivo.';
+}
+
+let miRol          = null;     // 'p1' | 'p2'
+let tintarP2       = false;    // P2 (cliente) elige la misma nave que P1 → se pinta de amarillo
+const COLOR_TINTE  = '#ffd21f';
+let esHost         = false;
+let nombres        = { p1: 'P1', p2: 'P2' };
+let sim            = null;     // ArenaSim (solo en el host)
+let buffer         = null;     // BufferSnapshots (host e invitado)
+let juegoIniciado  = false;
+let juegoTerminado = false;
+
+/*
+==============================================================================
+LOBBY
+==============================================================================
+*/
+const nombreInput = $('nombre');
+try { nombreInput.value = localStorage.getItem('arena_nombre') || ''; } catch (_) {}
+
+function miNombre() {
+  const n = nombreInput.value.trim() || 'Jugador';
+  try { localStorage.setItem('arena_nombre', n); } catch (_) {}
+  return n;
+}
+
+/*
+------------------------------------------------------------------------------
+SELECTOR DE NAVE (lobby)
+------------------------------------------------------------------------------
+*/
+const statsDe = i => ({ ...STATS_BASE, ...(skins[i].stats || {}) });
+
+const STATS_UI = [
+  { etiqueta: 'Velocidad', valor: s => s.velocidad },
+  { etiqueta: 'Proyectil', valor: s => s.velDisparo },
+  { etiqueta: 'Cadencia',  valor: s => 1000 / s.cadencia },
+  { etiqueta: 'Vida',      valor: s => s.vida },
+  { etiqueta: 'Daño',      valor: s => s.danio },
+];
+// Barras relativas a la mejor nave en cada stat
+const MAX_UI = STATS_UI.map(u => Math.max(...skins.map((_, i) => u.valor(statsDe(i)))));
+
+// La nave se guarda por NOMBRE (no por posición, así no se rompe si reordenas skins) y en
+// dos lugares: sessionStorage (propio de cada pestaña, sobrevive al "Volver al lobby")
+// y localStorage (valor inicial para pestañas nuevas). Con solo localStorage, dos pestañas
+// o ventanas del mismo navegador se pisaban la elección entre sí.
+const CLAVE_NAVE = 'arena_nave';
+function leerNaveGuardada() {
+  for (const store of ['sessionStorage', 'localStorage']) {
+    try {
+      const i = skins.findIndex(s => s.nombre === window[store].getItem(CLAVE_NAVE));
+      if (i >= 0) return i;
+    } catch (_) {}
+  }
+  return 0;
+}
+function guardarNave(i) {
+  for (const store of ['sessionStorage', 'localStorage']) {
+    try { window[store].setItem(CLAVE_NAVE, skins[i].nombre); } catch (_) {}
+  }
+}
+let skinElegida = leerNaveGuardada();
+
+// Precargar imágenes para que no aparezcan "de golpe" al empezar la partida
+skins.forEach(s => [s.nave, s.destruida, s.fuego, s.disparo].forEach(src => { new Image().src = src; }));
+
+function renderSelectorNave() {
+  const s = skins[skinElegida];
+  const img = $('nave-img');
+  img.src = s.nave;
+  img.style.setProperty('--nave-color', s.color);
+  $('nave-nombre').textContent = s.nombre;
+
+  const st = statsDe(skinElegida);
+  const filas = [];
+  STATS_UI.forEach((u, i) => {
+    const etiqueta = document.createElement('span');
+    etiqueta.className = 'stat-label';
+    etiqueta.textContent = u.etiqueta;
+    const barra = document.createElement('div');
+    barra.className = 'stat-barra';
+    const relleno = document.createElement('i');
+    relleno.style.width = Math.round(100 * u.valor(st) / MAX_UI[i]) + '%';
+    barra.appendChild(relleno);
+    filas.push(etiqueta, barra);
+  });
+  $('nave-stats').replaceChildren(...filas);
+}
+
+function cambiarNave(d) {
+  skinElegida = (skinElegida + d + skins.length) % skins.length;
+  guardarNave(skinElegida);
+  renderSelectorNave();
+}
+$('nave-prev').addEventListener('click', () => cambiarNave(-1));
+$('nave-next').addEventListener('click', () => cambiarNave(+1));
+renderSelectorNave();
+
+function setEstado(texto) { $('status-text').textContent = texto; }
+
+function modoEsperando(si) {
+  $('nave-prev').disabled     = si;
+  $('nave-next').disabled     = si;
+  $('btn-crear').hidden       = si;
+  $('btn-cancelar').hidden    = !si;
+  $('bloque-salas').hidden    = si;
+  nombreInput.disabled        = si;
+}
+
+function renderSalas(lista) {
+  const ul = $('lista-salas');
+  ul.replaceChildren();
+  if (!lista.length) {
+    const li = document.createElement('li');
+    li.className = 'vacio';
+    li.textContent = 'Nadie creó una sala todavía';
+    ul.appendChild(li);
+    return;
+  }
+  for (const s of lista) {
+    const li  = document.createElement('li');
+    const nom = document.createElement('span');
+    const cod = document.createElement('span');
+    const btn = document.createElement('button');
+    nom.className = 'sala-nombre';  nom.textContent = s.nombre;
+    cod.className = 'sala-codigo';  cod.textContent = s.id;
+    btn.className = 'btn';          btn.textContent = 'Unirse';
+    btn.addEventListener('click', () => {
+      socket.emit('unirse_sala', { roomId: s.id, nombre: miNombre(), skin: skinElegida });
+      setEstado('Entrando a la sala...');
+    });
+    li.append(nom, cod, btn);
+    ul.appendChild(li);
+  }
+}
+
+$('btn-crear').addEventListener('click', () => {
+  socket.emit('crear_sala', { nombre: miNombre(), skin: skinElegida });
+});
+$('btn-cancelar').addEventListener('click', () => {
+  socket.emit('cerrar_sala');
+  modoEsperando(false);
+  setEstado('');
+});
+$('restart-btn').addEventListener('click', () => location.reload());
+
+socket.on('connect',       () => { if (!juegoIniciado) setEstado(''); });
+socket.on('connect_error', () => { if (!juegoIniciado) setEstado('⚠ No se pudo conectar al servidor.'); });
+socket.on('salas',         renderSalas);
+socket.on('sala_creada',   () => { modoEsperando(true); setEstado('⏳ Esperando que alguien se una a tu sala...'); });
+socket.on('error_sala',    ({ mensaje }) => setEstado('⚠ ' + mensaje));
+
+socket.on('disconnect', () => {
+  if (juegoIniciado && !juegoTerminado) terminarPorDesconexion('¡Conexión perdida!');
+});
+socket.on('oponente_desconectado', () => {
+  if (juegoIniciado && !juegoTerminado) terminarPorDesconexion('¡Rival desconectado!');
+});
+
+/*
+==============================================================================
+INICIO DE PARTIDA
+==============================================================================
+*/
+socket.on('partida_iniciada', ({ rol, host, nombres: n, skins: elegidas }) => {
+  miRol   = rol;
+  esHost  = host;
+  nombres = n;
+
+  const sel = elegidas || { p1: 0, p2: 1 };
+  aplicarSkin(jugadores[0], sel.p1);
+  aplicarSkin(jugadores[1], sel.p2);
+  tintarP2 = sel.p1 === sel.p2;
+  jugadores[1].container.classList.toggle('tinte-amarillo', tintarP2);
+
+  $('mp-menu').hidden = true;
+  arenaEl.hidden      = false;
+  $('hud').hidden     = false;
+  ajustarArena();
+
+  $('label-p1').textContent = n.p1 + (rol === 'p1' ? ' (HOST)' : '');
+  $('label-p2').textContent = n.p2;
+  $(`hud-${rol}`).classList.add('yo');
+
+  // El host dibuja con ~1 tick de retraso; el invitado con ~2 para absorber jitter de red
+  buffer = new BufferSnapshots({ delayMs: esHost ? 17 : 35 });
+
+  if (esHost) {
+    sim = new ArenaSim({ skins: sel, stats: skins.map(s => s.stats) });
+    const snap = sim.snapshot();
+    buffer.empujar(snap, performance.now());
+    aplicarDiscretos(snap);
+    ultimoPaso = performance.now();
+    acum = 0;
+  }
+
+  juegoIniciado = true;
+  reproducirMusica();
+});
+
+/*
+==============================================================================
+HOST: bucle de simulación (tick fijo de 60 Hz, independiente de la pantalla)
+==============================================================================
+*/
+let acum = 0;
+let ultimoPaso = 0;
+
+function pasoHost(ahora) {
+  acum += Math.min(ahora - ultimoPaso, 100);   // tope: no "recuperar" pausas largas
+  ultimoPaso = ahora;
+
+  let hubo = false;
+  while (acum >= DT_MS && !sim.terminado) {
+    manejarEventos(sim.tick());
+    acum -= DT_MS;
+    hubo = true;
+  }
+  if (!hubo) return;
+
+  const snap = sim.snapshot();
+  buffer.empujar(snap, ahora);
+  aplicarDiscretos(snap);
+  socket.volatile.emit('sync_estado', snap);     // volátil: si se atrasa, se descarta
+
+  if (sim.terminado) {
+    socket.emit('game_over', { ganador: sim.ganador });
+    mostrarGameOver(sim.ganador);
+  }
+}
+
+// Inputs del invitado, ya validados por el servidor
+socket.on('input', ({ tipo, tecla }) => {
+  if (esHost && sim && !juegoTerminado) manejarEventos(sim.input('p2', tipo, tecla));
+});
+
+// El host reproduce cada evento localmente y se lo reenvía al invitado
+function manejarEventos(evs) {
+  for (const ev of evs) {
+    reproducirEvento(ev);
+    socket.emit('game_event', ev);
+  }
+}
+
+/*
+==============================================================================
+INVITADO: recibe el estado del host
+==============================================================================
+*/
+socket.on('sync_estado', snap => {
+  if (esHost || !juegoIniciado || juegoTerminado) return;
+  buffer.empujar(snap, performance.now());
+  aplicarDiscretos(snap);
+});
+socket.on('game_event', ev => { if (!esHost && juegoIniciado) reproducirEvento(ev); });
+socket.on('game_over',  ({ ganador }) => { if (!esHost && juegoIniciado) mostrarGameOver(ganador); });
+
+/*
+==============================================================================
+EFECTOS PUNTUALES (iguales en host e invitado)
+==============================================================================
+*/
+// Color del jugador para el fluido: el de su nave, o amarillo si es el P2 "clon"
+function colorDe(j) {
+  return (tintarP2 && j.id === 2) ? COLOR_TINTE : skins[Math.max(j.skinActual, 0)].color;
+}
+
+function jugadorDe(rol) { return jugadores[rol === 'p1' ? 0 : 1]; }
+
+function reproducirEvento(ev) {
+  if (ev.tipo === 'evento_disparo') {
+    reproducirDisparo();
+  }
+  if (ev.tipo === 'evento_danio') {
+    const j = jugadorDe(ev.playerId);
+    reproducirSonido();
+    j.container.style.filter = 'brightness(4) saturate(0)';
+    setTimeout(() => (j.container.style.filter = ''), 200);
+  }
+  if (ev.tipo === 'evento_pickup') {
+    const j = jugadorDe(ev.playerId);
+    reproducirRecolect();
+    j.container.style.filter = 'brightness(2) saturate(2) hue-rotate(100deg)';
+    setTimeout(() => (j.container.style.filter = ''), 300);
+  }
+}
+
+// Cambios discretos del estado (vida, skin, destrucción): al llegar cada snapshot
+function aplicarDiscretos(snap) {
+  [['p1', 0], ['p2', 1]].forEach(([rol, i]) => {
+    const e = snap[rol];
+    const j = jugadores[i];
+
+    if (e.skinActual !== j.skinActual) aplicarSkin(j, e.skinActual);
+    j.hpMax = e.hpMax;
+
+    const hpPrevio = j.hp;
+    j.hp = e.hp;
+    if (j.hp === 0 && hpPrevio > 0) destruirNave(j, e.x, e.y);
+  });
+  actualizarHUD();
+}
+
+function destruirNave(j, x, y) {
+  mostrarNavDestruida(j);
+  crearExplosion(x, y);
+  if (window.FluidFX && FluidFX.activo) {
+    const p = arenaAPantalla(x, y);
+    FluidFX.burst(p.x, p.y, colorDe(j), 16 * escalaArena);
+  }
+}
+
+function mostrarGameOver(ganador) {          // ganador: 'p1' | 'p2' | null (empate)
+  if (juegoTerminado) return;
+  juegoTerminado = true;
+  limpiarProyectiles();
+  sincronizarItem(null, true);
+
+  const perdedores = ganador === null ? jugadores : [jugadorDe(ganador === 'p1' ? 'p2' : 'p1')];
+  perdedores.forEach(j => { if (!j._destruida && j.x !== null) destruirNave(j, j.x, j.y); });
+
+  setTimeout(() => {
+    $('win-text').textContent = ganador === null ? '¡Empate!' : `¡${nombres[ganador]} gana!`;
+    $('win-screen').classList.add('visible');
+  }, 900);
+}
+
+function terminarPorDesconexion(texto) {
+  juegoTerminado = true;
+  limpiarProyectiles();
+  sincronizarItem(null, true);
+  $('win-text').textContent = texto;
+  $('win-screen').classList.add('visible');
+}
+
+/*
+==============================================================================
+PROYECTILES — DOM dentro de la arena
+==============================================================================
+*/
+const proyectilesDOM = new Map();   // id → <img>
+
+function sincronizarProyectiles(lista) {
+  const activos = new Set(lista.map(p => p.id));
+
+  for (const [id, el] of proyectilesDOM) {
+    if (!activos.has(id)) { el.remove(); proyectilesDOM.delete(id); }
+  }
+  for (const p of lista) {
+    let el = proyectilesDOM.get(p.id);
+    if (!el) {
+      el = document.createElement('img');
+      el.className = 'proyectil';
+      const skin = skins[p.skinActual];
+      el.src = skin.disparo;
+      // lado mayor del sprite en px; la imagen conserva su proporción (object-fit: contain en el CSS)
+      el.style.width = el.style.height = (skin.disparoTam || 80) + 'px';
+      if (tintarP2 && p.ownerRol === 'p2') el.classList.add('tinte-amarillo');
+      el.alt = '';
+      arenaEl.appendChild(el);
+      proyectilesDOM.set(p.id, el);
+    }
+    // translate(-50%, -50%) centra el sprite en (x, y) sea cual sea su tamaño
+    el.style.transform = `translate3d(${p.x}px, ${p.y}px, 0) translate(-50%, -50%) rotate(${p.angulo}deg)`;
+  }
+}
+
+function limpiarProyectiles() {
+  for (const el of proyectilesDOM.values()) el.remove();
+  proyectilesDOM.clear();
+}
+
+/*
+==============================================================================
+ÍTEM DE VIDA
+==============================================================================
+*/
+let itemActivoEl = null;
+
+function sincronizarItem(item, forzarLimpiar = false) {
+  // El sim genera un ítem nuevo cada 8 s aunque el anterior siga vivo (dura 12 s).
+  // Antes el dibujo viejo se quedaba en su lugar y el ítem real estaba en otro lado.
+  if (itemActivoEl && item && itemActivoEl._id !== item.id) {
+    itemActivoEl.remove();
+    itemActivoEl = null;
+  }
+  if (item && !itemActivoEl && !forzarLimpiar) {
+    const el = document.createElement('img');
+    el.classList.add('health-item');
+    el.src = 'healt.png';
+    el.alt = '';
+    el.style.left = (item.x - ITEM_RADIO) + 'px';
+    el.style.top  = (item.y - ITEM_RADIO) + 'px';
+    arenaEl.appendChild(el);
+    el._id = item.id;
+    itemActivoEl = el;
+  } else if ((!item || forzarLimpiar) && itemActivoEl) {
+    const viejo = itemActivoEl;
+    viejo.classList.add('health-item--recogido');
+    setTimeout(() => viejo.remove(), 350);
+    itemActivoEl = null;
+  }
+}
+
+/*
+==============================================================================
+HUD
+==============================================================================
+*/
+function actualizarHUD() {
+  jugadores.forEach(j => {
+    $(`hearts-p${j.id}`).textContent = '❤️'.repeat(j.hp) + '🖤'.repeat(Math.max(0, j.hpMax - j.hp));
+  });
+}
+
+/*
+==============================================================================
+FLUIDO — las naves empujan el fluido al moverse
+==============================================================================
+*/
+function estelaFluido(j, e, xPrev, yPrev, dt) {
+  if (!window.FluidFX || !FluidFX.activo || xPrev === null) return;
+
+  const dx   = j.x - xPrev;
+  const dy   = j.y - yPrev;
+  const dist = Math.hypot(dx, dy);
+  if (dist > ARENA_W / 3) return;                 // cruzó el borde de la arena: no salpicar
+
+  const color = colorDe(j);
+  const k     = escalaArena;
+
+  // 1) Estela del casco: arrastra el fluido en la dirección real del movimiento
+  if (dist > 0.4) {
+    const c = arenaAPantalla(j.x, j.y);
+    FluidFX.splat(c.x, c.y, dx * k, dy * k, color, { radio: 0.12, intensidad: 0.5 });
+  }
+
+  // 2) Escape del motor: empuja el fluido hacia atrás cuando acelera
+  if (e.acelera) {
+    const rad = e.angulo * Math.PI / 180;
+    const bx = -Math.sin(rad), by = Math.cos(rad);           // opuesto al rumbo
+    const c  = arenaAPantalla(j.x + bx * 40, j.y + by * 40);
+    const f  = 14 * k * Math.min(dt * 60, 3);                // normalizado por frame
+    FluidFX.splat(c.x, c.y, bx * f, by * f, color, { radio: 0.08, intensidad: 1.2 });
+  }
+}
+
+/*
+==============================================================================
+RENDER (requestAnimationFrame) — host e invitado usan el mismo camino
+==============================================================================
+*/
+const FUEGO_SONIDO_MS = 80;
+
+function renderizar(est, ahora, dt) {
+  jugadores.forEach((j, i) => {
+    if (j._destruida) return;
+    const e = i === 0 ? est.p1 : est.p2;
+
+    const xPrev = j.x, yPrev = j.y;
+    j.x = e.x; j.y = e.y; j.angulo = e.angulo;
+
+    j.container.style.transform =
+      `translate3d(${(e.x - RADIO).toFixed(1)}px, ${(e.y - RADIO).toFixed(1)}px, 0) rotate(${e.angulo.toFixed(1)}deg)`;
+
+    // Parpadeo de invulnerabilidad
+    j.container.style.opacity = e.invulnerable && Math.sin(ahora / 70) > 0 ? '0.25' : '1';
+
+    // Llama del motor + sonido de propulsión
+    if (e.acelera) {
+      j.fuego.style.opacity   = '1';
+      j.fuego.style.transform = `scale(${0.8 + Math.random() * 0.4})`;
+      if (ahora - j.ultimoSonido > FUEGO_SONIDO_MS) {
+        reproducirPropulsion();
+        j.ultimoSonido = ahora;
+      }
+    } else {
+      j.fuego.style.opacity = '0';
+    }
+
+    estelaFluido(j, e, xPrev, yPrev, dt);
+  });
+
+  if (!juegoTerminado) {
+    sincronizarProyectiles(est.proyectiles);
+    sincronizarItem(est.item);
+  }
+}
+
+let ultimoFrame = performance.now();
+
+function loop(ahora) {
+  const dt = Math.min((ahora - ultimoFrame) / 1000, 0.1);
+  ultimoFrame = ahora;
+
+  if (juegoIniciado) {
+    if (esHost && !juegoTerminado) pasoHost(ahora);
+    const est = buffer.muestrear(ahora);
+    if (est) renderizar(est, ahora, dt);
+  }
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+/*
+==============================================================================
+EXPLOSIÓN Y DESTRUCCIÓN DE NAVE (coordenadas lógicas de la arena)
+==============================================================================
+*/
+function crearExplosion(x, y) {
+  const wrap = document.createElement('div');
+  wrap.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:0;height:0;pointer-events:none;z-index:9;`;
+  arenaEl.appendChild(wrap);
+
+  // — Flash central —
+  const core = document.createElement('div');
+  core.style.cssText = 'position:absolute;width:90px;height:90px;border-radius:50%;background:radial-gradient(circle,#fff 0%,#ffee44 35%,#ff5500 65%,transparent 100%);';
+  wrap.appendChild(core);
+  core.animate([
+    { transform: 'translate(-50%,-50%) scale(0.1)', opacity: 1 },
+    { transform: 'translate(-50%,-50%) scale(1.6)', opacity: 1, offset: 0.25 },
+    { transform: 'translate(-50%,-50%) scale(2.2)', opacity: 0 }
+  ], { duration: 700, easing: 'ease-out', fill: 'forwards' });
+
+  // — Ondas de choque —
+  for (let r = 0; r < 2; r++) {
+    const ring = document.createElement('div');
+    const sz   = 100 + r * 30;
+    ring.style.cssText = `position:absolute;width:${sz}px;height:${sz}px;border-radius:50%;border:${3 - r}px solid ${r === 0 ? '#ffb300' : '#ff5500'};box-sizing:border-box;`;
+    wrap.appendChild(ring);
+    ring.animate([
+      { transform: 'translate(-50%,-50%) scale(0.05)', opacity: 0.9 },
+      { transform: 'translate(-50%,-50%) scale(2.5)',  opacity: 0 }
+    ], { duration: 650 + r * 100, delay: r * 80, easing: 'ease-out', fill: 'forwards' });
+  }
+
+  // — Esquirlas / chispas —
+  const SPARKS  = 18;
+  const COLORES = ['#ffb300', '#ff5500', '#ff0000', '#ffffff', '#ffee44', '#ff8800'];
+  for (let i = 0; i < SPARKS; i++) {
+    const angle = (i / SPARKS) * Math.PI * 2 + (Math.random() - 0.5) * 0.5;
+    const dist  = 65 + Math.random() * 90;
+    const endX  = Math.cos(angle) * dist;
+    const endY  = Math.sin(angle) * dist;
+    const color = COLORES[Math.floor(Math.random() * COLORES.length)];
+    const sz    = 3 + Math.random() * 7;
+    const dur   = 480 + Math.random() * 380;
+
+    const spark = document.createElement('div');
+    spark.style.cssText = `position:absolute;width:${sz}px;height:${sz}px;border-radius:${Math.random() > 0.4 ? '50%' : '2px'};background:${color};left:0;top:0;box-shadow:0 0 5px ${color};`;
+    wrap.appendChild(spark);
+    spark.animate([
+      { transform: 'translate(-50%,-50%) translate(0,0)', opacity: 1 },
+      { transform: `translate(-50%,-50%) translate(${endX}px,${endY}px) scale(0)`, opacity: 0 }
+    ], { duration: dur, easing: 'ease-out', fill: 'forwards', delay: Math.random() * 60 });
+  }
+
+  // — Nubes de humo —
+  for (let s = 0; s < 6; s++) {
+    const angle = Math.random() * Math.PI * 2;
+    const dist  = 15 + Math.random() * 35;
+    const endX  = Math.cos(angle) * dist;
+    const endY  = Math.sin(angle) * dist;
+    const sz    = 28 + Math.random() * 38;
+
+    const smoke = document.createElement('div');
+    smoke.style.cssText = `position:absolute;width:${sz}px;height:${sz}px;border-radius:50%;background:radial-gradient(circle,rgba(120,90,60,0.55) 0%,transparent 70%);left:0;top:0;`;
+    wrap.appendChild(smoke);
+    smoke.animate([
+      { transform: 'translate(-50%,-50%) translate(0,0) scale(0.2)', opacity: 0.7 },
+      { transform: `translate(-50%,-50%) translate(${endX}px,${endY}px) scale(1.8)`, opacity: 0 }
+    ], { duration: 900 + Math.random() * 400, delay: 120 + Math.random() * 120, easing: 'ease-out', fill: 'forwards' });
+  }
+
+  setTimeout(() => wrap.remove(), 1500);
+}
+
+/** Cambia la imagen a su versión destruida y la desvanece. Una sola vez por nave. */
+function mostrarNavDestruida(jugador) {
+  if (jugador._destruida) return;
+  jugador._destruida = true;
+
+  jugador.fuego.style.opacity = '0';
+  jugador.coheteImg.src = skins[Math.max(jugador.skinActual, 0)].destruida;
+
+  jugador.container.style.transition = 'opacity 0.9s ease-out';
+  setTimeout(() => { jugador.container.style.opacity = '0'; }, 250);
+}
+
+/*
+==============================================================================
+ENTRADA: TECLADO
+==============================================================================
+*/
+function enviarInput(tipo, tecla) {
+  if (!juegoIniciado || juegoTerminado) return;
+  if (esHost) manejarEventos(sim.input('p1', tipo, tecla));   // el host se aplica a sí mismo
+  else        socket.emit('input', { tipo, tecla });          // el invitado se lo manda al host
+}
+
+// WASD y flechas hacen lo mismo. Se recuerda qué teclas físicas están apretadas
+// para que soltar una (p. ej. W) no corte el movimiento si la otra (↑) sigue apretada.
+const MOVIMIENTO = {
+  a: 'izq',    arrowleft:  'izq',
+  d: 'der',    arrowright: 'der',
+  w: 'arriba', arrowup:    'arriba',
+  s: 'abajo',  arrowdown:  'abajo',
+};
+const teclasFisicas = new Set();
+const accionPresionada = acc => [...teclasFisicas].some(k => MOVIMIENTO[k] === acc);
+
+window.addEventListener('keydown', e => {
+  if (!juegoIniciado) return;
+  const key = e.key.toLowerCase();
+  if ([' ', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(key)) e.preventDefault();
+
+  if (MOVIMIENTO[key]) {
+    if (!e.repeat && !teclasFisicas.has(key)) {
+      const yaActiva = accionPresionada(MOVIMIENTO[key]);
+      teclasFisicas.add(key);
+      if (!yaActiva) enviarInput('keydown', MOVIMIENTO[key]);
+    }
+    return;
+  }
+  if (key === ' ')     { enviarInput('keydown', 'disparar'); return; }      // mantener = fuego continuo
+});
+
+window.addEventListener('keyup', e => {
+  if (!juegoIniciado) return;
+  const key = e.key.toLowerCase();
+  if (MOVIMIENTO[key]) {
+    teclasFisicas.delete(key);
+    if (!accionPresionada(MOVIMIENTO[key])) enviarInput('keyup', MOVIMIENTO[key]);
+  }
+});
+
+// Si la ventana pierde el foco con una tecla apretada, nunca llega el keyup:
+// soltar todo para que la nave no quede acelerando/girando sola.
+function soltarTodo() {
+  teclasFisicas.clear();
+  ['izq', 'der', 'arriba', 'abajo'].forEach(t => enviarInput('keyup', t));
+}
+window.addEventListener('blur', soltarTodo);
+document.addEventListener('visibilitychange', () => { if (document.hidden) soltarTodo(); });
+
+/*
+==============================================================================
+JOYSTICK MÓVIL VINTAGE — envía inputs igual que el teclado
+==============================================================================
+*/
+(function iniciarJoystick() {
+  const controls = $('mobile-controls');
+  const zone     = $('joystick-zone');
+  const base     = $('joystick-base');
+  const knob     = $('joystick-knob');
+  const btnFire  = $('btn-fire');
+
+  const MAX_DIST = 38;
+  const UMBRAL   = 0.30;
+
+  let touchActivo = null;
+  let baseCenter  = { x: 0, y: 0 };
+  const NEUTRO    = { izq: false, der: false, arriba: false, abajo: false };
+  let estadoPrev  = { ...NEUTRO };
+
+  // 8 direcciones en pantalla (x → derecha, y → abajo), en sentido horario desde la derecha
+  const DIRS       = [[1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1], [0, -1], [1, -1]];
+  const HISTERESIS = 0.12;      // evita parpadeo entre direcciones justo en el borde del sector
+  let sector       = null;
+
+  function estadoDeSector(s) {
+    const [x, y] = DIRS[s];
+    return { izq: x < 0, der: x > 0, arriba: y < 0, abajo: y > 0 };
+  }
+
+  /** Convierte el desplazamiento del knob en una de las 8 direcciones (o neutro). */
+  function direccion8(dx, dy, dist) {
+    if (dist / MAX_DIST < UMBRAL) { sector = null; return { ...NEUTRO }; }   // zona muerta
+
+    const pos = Math.atan2(dy, dx) / (Math.PI / 4);        // ángulo en unidades de sector (−4…4)
+    if (sector !== null) {
+      let d = Math.abs(pos - sector) % 8;
+      if (d > 4) d = 8 - d;
+      if (d < 0.5 + HISTERESIS) return estadoDeSector(sector);   // sigue en la dirección actual
+    }
+    sector = ((Math.round(pos) % 8) + 8) % 8;
+    return estadoDeSector(sector);
+  }
+
+  function resetKnob() {
+    knob.style.left      = '50%';
+    knob.style.top       = '50%';
+    knob.style.transform = 'translate(-50%, -50%)';
+  }
+  resetKnob();
+
+  function getCenterOfBase() {
+    const r = base.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  }
+
+  function moverKnob(tx, ty) {
+    const dx    = tx - baseCenter.x;
+    const dy    = ty - baseCenter.y;
+    const dist  = Math.sqrt(dx * dx + dy * dy);
+    const ang   = Math.atan2(dy, dx);
+    const cDist = Math.min(dist, MAX_DIST);
+
+    knob.style.left      = `calc(50% + ${Math.cos(ang) * cDist}px)`;
+    knob.style.top       = `calc(50% + ${Math.sin(ang) * cDist}px)`;
+    knob.style.transform = 'translate(-50%, -50%)';
+
+    aplicarEstadoTactil(direccion8(dx, dy, dist));
+  }
+
+  function liberarKnob() {
+    touchActivo = null;
+    resetKnob();
+    sector = null;
+    aplicarEstadoTactil({ ...NEUTRO });
+  }
+
+  function aplicarEstadoTactil(nuevo) {
+    if (!juegoIniciado) return;
+    ['izq', 'der', 'arriba', 'abajo'].forEach(tecla => {
+      if (nuevo[tecla] === estadoPrev[tecla]) return;
+      enviarInput(nuevo[tecla] ? 'keydown' : 'keyup', tecla);
+    });
+    estadoPrev = { ...nuevo };
+  }
+
+  zone.addEventListener('touchstart', e => {
+    e.preventDefault();
+    if (touchActivo !== null) return;
+    const t = e.changedTouches[0];
+    touchActivo = t.identifier;
+    baseCenter  = getCenterOfBase();
+    moverKnob(t.clientX, t.clientY);
+  }, { passive: false });
+
+  zone.addEventListener('touchmove', e => {
+    e.preventDefault();
+    for (const t of e.changedTouches) {
+      if (t.identifier === touchActivo) { moverKnob(t.clientX, t.clientY); break; }
+    }
+  }, { passive: false });
+
+  zone.addEventListener('touchend', e => {
+    for (const t of e.changedTouches) {
+      if (t.identifier === touchActivo) { liberarKnob(); break; }
+    }
+  });
+  zone.addEventListener('touchcancel', liberarKnob);
+
+  const tocar = (btn, tecla) => btn.addEventListener('touchstart', e => {
+    e.preventDefault();
+    enviarInput('keydown', tecla);
+  }, { passive: false });
+  tocar(btnFire,  'disparar');
+
+  window.addEventListener('touchstart', function mostrarControles() {
+    controls.style.display = 'flex';
+    window.removeEventListener('touchstart', mostrarControles);
+  }, { once: true, passive: true });
+})();

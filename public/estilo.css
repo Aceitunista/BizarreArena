@@ -1,0 +1,646 @@
+/* ============================================================
+   ARENA 1v1 LAN — mismo estilo que la página "Carrera Espacial"
+   (paleta dorada/violeta, doble borde, esquinas ▒╩◉┬▓, CRT)
+   ============================================================ */
+
+@import url('https://fonts.googleapis.com/css2?family=Playfair+Display:ital,wght@0,400;0,700;0,900;1,400&family=Special+Elite&family=IM+Fell+English+SC&display=swap');
+
+/* === VARIABLES === */
+:root {
+  --sepia-oscuro: #1a0e00;
+  --sepia-medio:  #3d3d3d;
+  --sepia-claro:  #885200;
+  --oro-viejo:    #ffbb00;
+  --oro-palido:   #fffeb8;
+  --crema:        #f5ead0;
+  --rojo-vintage: #8b1a1a;
+  --azul-vintage: #ffa125;
+  --papel:        #1e052a;
+  --glow-ambar:   0 0 8px #ffb300, 0 0 20px rgba(255,179,0,0.4);
+  --glow-fuerte:  0 0 14px #ffb300, 0 0 40px rgba(255,179,0,0.6);
+}
+
+/* === BASE === */
+*, *::before, *::after { box-sizing: border-box; }
+[hidden] { display: none !important; }
+
+html, body { height: 100%; margin: 0; overflow: hidden; }
+html, body { touch-action: none; overscroll-behavior: none; }   /* sin zoom/scroll accidental en celular */
+
+body {
+  font-family: 'Special Elite', 'Courier New', serif;
+  color: var(--crema);
+  line-height: 1.5;
+  letter-spacing: 0.03em;
+  background-color: var(--papel);
+  background-image:url("ejgdijdfh.png");
+}
+
+/* === EFECTO CRT (optimizado: se anima transform, que corre en la GPU) === */
+body::after {
+  content: "";
+  position: fixed;
+  top: -400px; left: 0; right: 0; bottom: 0;
+  z-index: 99998;
+  pointer-events: none;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 2px,
+    rgba(0,0,0,0.3) 2px,
+    rgba(0,0,0,0.03) 4px
+  );
+  will-change: transform;
+  animation: scanroll 20s linear infinite;
+}
+@keyframes scanroll {
+  from { transform: translateY(0); }
+  to   { transform: translateY(400px); }   /* 400 = múltiplo de 4px → loop sin salto */
+}
+@media (hover: none) and (pointer: coarse) {
+  body::after { display: none; }
+  .hearts { animation: none; }
+}
+
+/* === FLUIDO === */
+#fluid-canvas {
+  position: fixed;
+  top: 0; left: 0;
+  width: 100%; height: 100%;      /* NO 100vw/100vh: en celular 100vh es más alto que la pantalla visible */
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* === ARENA (el JS le aplica la escala) === */
+#arena {
+  position: fixed;
+  left: 50%; top: 50%;
+  width: 1280px; height: 720px;
+  transform: translate(-50%, -50%);
+  transform-origin: center center;
+  z-index: 2;
+  pointer-events: none;
+  box-shadow: 0 0 0 2px var(--sepia-claro), 0 0 0 5px rgba(136,82,0,0.35);
+}
+
+/* === NAVES === */
+.nave-container {
+  position: absolute;
+  left: 0; top: 0;
+  width: 60px; height: 60px;
+  transform-origin: center center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  will-change: transform;
+}
+.cohete {
+  position: absolute;
+  width: 60px;
+  transform-origin: center center;
+  user-select: none;
+  pointer-events: none;
+}
+.fuego {
+  position: absolute;
+  width: 100px;
+  margin-top: 20px;
+  opacity: 0;
+  transition: opacity 0.1s;
+  pointer-events: none;
+}
+
+/* === PROYECTILES === */
+.proyectil {
+  position: absolute;
+  left: 0; top: 0;
+  width: 80px; height: 80px;      /* el JS lo ajusta por nave (skins[i].disparoTam) */
+  object-fit: contain;            /* no deformar sprites que no son cuadrados */
+  pointer-events: none;
+  transform-origin: center;
+  will-change: transform;
+}
+
+/* === HUD === */
+#hud {
+  position: fixed;
+  top: 0; left: 0; right: 0;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  padding: 8px 12px;
+  z-index: 10;
+  pointer-events: none;
+}
+.hud-player {
+  background: linear-gradient(135deg, rgba(9,0,92,0.6) 0%, rgba(23,0,26,0.9) 100%);
+  border: 1px solid var(--sepia-claro);
+  outline: 3px double var(--sepia-claro);
+  outline-offset: -5px;
+  padding: 8px 18px;
+  min-width: 190px;
+  position: relative;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.5);
+  text-align: center;
+}
+.hud-player.yo { border-color: var(--oro-viejo); outline-color: var(--oro-viejo); }
+.player-label {
+  font-family: 'Playfair Display', Georgia, serif;
+  font-size: 1em;
+  font-style: italic;
+  color: var(--oro-palido);
+  letter-spacing: 0.06em;
+  border-bottom: 1px solid rgba(255,187,0,0.4);
+  padding-bottom: 4px;
+  margin-bottom: 6px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 220px;
+}
+.hearts {
+  font-size: 18px;
+  letter-spacing: 3px;
+  animation: heartGlow 2.5s ease-in-out infinite;
+}
+@keyframes heartGlow {
+  0%, 100% { filter: brightness(1); }
+  50%      { filter: brightness(1.3) drop-shadow(0 0 4px red); }
+}
+.controls-hint { font-size: 0.7em; opacity: 0.6; margin-top: 2px; }
+.hud-center { text-align: center; padding-top: 6px; }
+#round-label {
+  font-family: 'Playfair Display', Georgia, serif;
+  font-style: italic;
+  color: var(--oro-palido);
+  letter-spacing: 0.06em;
+  border-bottom: 1px solid rgba(255,187,0,0.4);
+  padding-bottom: 4px;
+}
+
+/* === CAJAS (lobby / fin de partida) — igual que los <article> de la página === */
+.menu-box {
+  background: linear-gradient(135deg, rgba(9,0,92,0.6) 0%, rgba(23,0,26,0.9) 100%);
+  border: 1px solid var(--sepia-claro);
+  outline: 3px double var(--sepia-claro);
+  outline-offset: -7px;
+  padding: 20px 28px 24px;
+  position: relative;
+  box-shadow: 0 6px 24px rgba(0,0,0,0.5);
+  width: min(92vw, 460px);
+  text-align: center;
+}
+.menu-box::before, .menu-box::after {
+  content: "▒╩◉┬▓";
+  position: absolute;
+  top: 6px;
+  font-size: 18px;
+  line-height: 1;
+  color: var(--oro-viejo);
+  opacity: 0.7;
+}
+.menu-box::before { left: 10px; }
+.menu-box::after  { right: 10px; }
+
+.menu-box h1 {
+  font-family: 'Playfair Display', Georgia, serif;
+  font-size: 1.8em;
+  font-weight: 900;
+  font-style: italic;
+  color: var(--oro-viejo);
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  margin: 18px 0 10px;
+  text-shadow: 2px 2px 0 rgba(0,0,0,0.5), 0 0 20px rgba(201,168,76,0.3);
+}
+.menu-box h1::before, .menu-box h1::after {
+  content: "";
+  display: block;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--oro-viejo), transparent);
+  margin: 6px auto;
+  width: 80%;
+}
+.menu-box h2 {
+  font-family: 'Playfair Display', Georgia, serif;
+  font-size: 1.05em;
+  font-style: italic;
+  font-weight: 400;
+  color: var(--oro-palido);
+  letter-spacing: 0.06em;
+  border-bottom: 1px solid rgba(255,187,0,0.4);
+  padding-bottom: 6px;
+  margin: 18px 0 8px;
+}
+
+#mp-menu, #win-screen {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+#mp-menu    { z-index: 40; }
+#win-screen { z-index: 50; display: none; background: rgba(0,0,0,0.55); }
+#win-screen.visible { display: flex; }
+
+/* === BOTONES (mismo look que los links del <nav> de la página) === */
+.btn {
+  display: inline-block;
+  font-family: 'IM Fell English SC', Georgia, serif;
+  font-size: 15px;
+  color: var(--oro-palido);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  padding: 8px 16px;
+  margin: 6px 4px;
+  border: 1px solid #000;
+  border-radius: 3px;
+  background: linear-gradient(180deg, var(--azul-vintage) 0%, #4d2e00 100%);
+  cursor: pointer;
+  transition: all 0.25s ease;
+}
+.btn:hover {
+  color: var(--oro-viejo);
+  border-color: var(--oro-viejo);
+  letter-spacing: 0.16em;
+  filter: brightness(1.15);
+}
+.btn:active { transform: scale(0.97); }
+
+/* === LOBBY === */
+.campo { display: flex; align-items: center; justify-content: center; gap: 10px; margin: 8px 0; }
+.campo span { font-family: 'IM Fell English SC', serif; color: var(--oro-palido); letter-spacing: 0.08em; }
+#nombre {
+  font-family: 'Special Elite', 'Courier New', monospace;
+  font-size: 1em;
+  color: var(--crema);
+  background: rgba(0,0,0,0.45);
+  border: 1px solid var(--sepia-claro);
+  padding: 6px 10px;
+  width: 170px;
+  outline: none;
+}
+#nombre:focus { border-color: var(--oro-viejo); box-shadow: 0 0 8px rgba(255,187,0,0.35); }
+
+#lista-salas { list-style: none; margin: 0; padding: 0; max-height: 220px; overflow-y: auto; }
+#lista-salas li {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 8px;
+  border-bottom: 1px dotted rgba(255,187,0,0.25);
+}
+#lista-salas li.vacio { justify-content: center; opacity: 0.6; font-size: 0.9em; padding: 12px; }
+.sala-nombre { flex: 1; text-align: left; color: var(--crema); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sala-codigo { font-family: 'IM Fell English SC', serif; color: var(--oro-viejo); opacity: 0.7; letter-spacing: 0.15em; }
+
+#status-text {
+  font-family: 'IM Fell English SC', serif;
+  color: var(--oro-viejo);
+  min-height: 1.5em;
+  margin: 14px 0 0;
+  letter-spacing: 0.05em;
+}
+
+/* === NOMBRE DE SKIN === */
+.skin-label {
+  position: fixed;
+  top: 92px;
+  background: rgba(5,4,0,0.85);
+  color: var(--oro-viejo);
+  font-family: 'IM Fell English SC', serif;
+  font-size: 15px;
+  letter-spacing: 2px;
+  padding: 4px 16px;
+  border: 1px solid var(--sepia-claro);
+  pointer-events: none;
+  transition: opacity 0.4s;
+  z-index: 20;
+  text-shadow: var(--glow-ambar);
+  text-transform: uppercase;
+}
+
+::selection { background: var(--oro-viejo); color: var(--sepia-oscuro); }
+
+/* ===================== ÍTEM DE VIDA ===================== */
+.health-item {
+  position: absolute;
+  width: 44px;
+  height: 44px;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 26px;
+  pointer-events: none;
+  user-select: none;
+ 
+  /* Fondo circular estilo cápsula vintage */
+  background: radial-gradient(circle at 40% 35%, #1a1000, #080500);
+  border: 2px solid #ffb300;
+  border-radius: 50%;
+  box-shadow:
+    0 0 10px rgba(255, 179, 0, 0.5),
+    0 0 24px rgba(255, 100, 100, 0.3),
+    inset 0 0 10px rgba(0, 0, 0, 0.6);
+ 
+  /* Pulsación para llamar la atención */
+  animation: itemPulse 1.2s ease-in-out infinite, itemAppear 0.35s cubic-bezier(0.175, 0.885, 0.32, 1.4) forwards;
+}
+ 
+@keyframes itemAppear {
+  0%   { transform: scale(0) rotate(-30deg); opacity: 0; }
+  100% { transform: scale(1) rotate(0deg);   opacity: 1; }
+}
+ 
+@keyframes itemPulse {
+  0%, 100% {
+    box-shadow:
+      0 0 10px rgba(255, 179, 0, 0.5),
+      0 0 24px rgba(255, 100, 100, 0.3),
+      inset 0 0 10px rgba(0,0,0,0.6);
+    transform: scale(1);
+  }
+  50% {
+    box-shadow:
+      0 0 18px rgba(255, 179, 0, 0.9),
+      0 0 40px rgba(255, 80, 80, 0.5),
+      inset 0 0 10px rgba(0,0,0,0.6);
+    transform: scale(1.12);
+  }
+}
+ 
+/* Animación al ser recogido */
+.health-item--recogido {
+  animation: itemPickup 0.35s ease-out forwards !important;
+}
+ 
+@keyframes itemPickup {
+  0%   { transform: scale(1);   opacity: 1; }
+  60%  { transform: scale(2.2); opacity: 0.6; }
+  100% { transform: scale(0);   opacity: 0; }
+}
+
+
+/* ===================== JOYSTICK MÓVIL VINTAGE ===================== */
+#mobile-controls {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  z-index: 5000;
+  padding: 0 28px 32px;
+  align-items: flex-end;
+  justify-content: space-between;
+  pointer-events: none;
+}
+
+/* En no-móvil, los controles están ocultos */
+@media (hover: hover) and (pointer: fine) {
+  #mobile-controls {
+    display: none !important;
+  }
+}
+
+/* En móvil, los controles están visibles */
+@media (hover: none) and (pointer: coarse) {
+  #mobile-controls {
+    display: flex;
+  }
+}
+
+/* ── Zona del joystick (izquierda) ── */
+#joystick-zone {
+  pointer-events: all;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+#joystick-label {
+  font-family: 'IM Fell English SC', serif;
+  font-size: 10px;
+  letter-spacing: 3px;
+  color: var(--oro-viejo);
+  opacity: 0.6;
+  text-shadow: var(--glow-ambar);
+}
+
+#joystick-base {
+  width: 130px;
+  height: 130px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 38% 32%, #4a3010 0%, #1a0e00 70%);
+  border: 3px solid var(--oro-viejo);
+  outline: 1px solid rgba(201,168,76,0.25);
+  outline-offset: -10px;
+  box-shadow:
+    0 0 14px rgba(201,168,76,0.35),
+    0 0 34px rgba(201,168,76,0.1),
+    inset 0 0 24px rgba(0,0,0,0.75),
+    inset 0 2px 5px rgba(201,168,76,0.15);
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Marcas cardinales grabadas */
+/*
+#joystick-base::before {
+  content: "▲";
+  position: absolute;
+  top: 5px; left: 50%; transform: translateX(-50%);
+  font-size: 9px;
+  color: var(--oro-viejo);
+  opacity: 0.45;
+  pointer-events: none;
+}
+#joystick-base::after {
+  content: "◀ ▶";
+  position: absolute;
+  top: 50%; left: 50%; transform: translate(-50%, -50%);
+  font-size: 8px;
+  letter-spacing: 32px;
+  color: var(--oro-viejo);
+  opacity: 0.3;
+  pointer-events: none;
+  white-space: nowrap;
+}
+*/
+
+#joystick-knob {
+  width: 52px;
+  height: 52px;
+  border-radius: 50%;
+  background:
+    radial-gradient(circle at 35% 30%, #c9a84c 0%, #7a5c2e 35%, #3b2506 65%, #1a0e00 100%);
+  border: 2px solid var(--oro-viejo);
+  box-shadow:
+    0 0 10px rgba(201,168,76,0.55),
+    0 2px 6px rgba(0,0,0,0.6),
+    inset 0 2px 4px rgba(255,255,255,0.12),
+    inset 0 -2px 4px rgba(0,0,0,0.5);
+  position: absolute; /* posicionado por JS con translate */
+  transition: none; /* movimiento directo sin lag */
+  cursor: grab;
+}
+
+/* Detalle central tipo tornillo vintage */
+#joystick-knob::after {
+  content: "";
+  position: absolute;
+  top: 50%; left: 50%;
+  transform: translate(-50%, -50%);
+  width: 18px; height: 18px;
+  border-radius: 50%;
+  background: radial-gradient(circle at 40% 35%, rgba(201,168,76,0.35), transparent 70%);
+  border: 1px solid rgba(201,168,76,0.45);
+}
+
+/* ── Botones de acción (derecha) ── */
+#action-buttons {
+  pointer-events: all;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.skin-row {
+  display: flex;
+  gap: 10px;
+}
+
+/* Base compartida de botones */
+.mobile-btn {
+  background: radial-gradient(circle at 38% 32%, #4a3010 0%, #1a0e00 75%);
+  border: 2px solid var(--oro-viejo);
+  color: var(--oro-palido);
+  font-family: 'Special Elite', serif;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow:
+    0 0 10px rgba(201,168,76,0.3),
+    inset 0 0 10px rgba(0,0,0,0.55);
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  touch-action: manipulation;
+  transition: box-shadow 0.1s, border-color 0.1s, transform 0.08s;
+  position: relative;
+  overflow: hidden;
+}
+
+/* Reflejo superior estilo cristal viejo */
+.mobile-btn::before {
+  content: "";
+  position: absolute;
+  top: 6px; left: 12%;
+  width: 76%; height: 28%;
+  border-radius: 50%;
+  background: linear-gradient(180deg, rgba(255,255,255,0.1) 0%, transparent 100%);
+  pointer-events: none;
+}
+
+.mobile-btn:active {
+  transform: scale(0.91);
+  box-shadow:
+    0 0 20px rgba(201,168,76,0.75),
+    inset 0 0 14px rgba(0,0,0,0.6);
+  border-color: var(--oro-palido);
+}
+
+/* Botón disparar: acento rojo vintage */
+.fire-btn {
+  width: 88px;
+  height: 88px;
+  font-size: 30px;
+  border-color: #a83232;
+  color: #f5c0c0;
+  box-shadow:
+    0 0 14px rgba(180,40,40,0.5),
+    0 0 32px rgba(180,40,40,0.18),
+    inset 0 0 10px rgba(0,0,0,0.55);
+  background: radial-gradient(circle at 38% 32%, #5a1a1a 0%, #1a0500 75%);
+}
+.fire-btn:active {
+  box-shadow:
+    0 0 26px rgba(220,60,60,0.9),
+    0 0 50px rgba(220,60,60,0.4),
+    inset 0 0 14px rgba(0,0,0,0.6);
+  border-color: #e05050;
+}
+
+/* Botones de skin: más pequeños */
+.skin-btn {
+  width: 48px;
+  height: 48px;
+  font-size: 13px;
+  opacity: 0.85;
+}
+
+/* Animación de pulso solo en el botón de fuego para llamar atención */
+@keyframes firePulse {
+  0%, 100% { box-shadow: 0 0 14px rgba(180,40,40,0.5), 0 0 32px rgba(180,40,40,0.18), inset 0 0 10px rgba(0,0,0,0.55); }
+  50%       { box-shadow: 0 0 22px rgba(200,60,60,0.75), 0 0 44px rgba(200,60,60,0.3), inset 0 0 10px rgba(0,0,0,0.55); }
+}
+.fire-btn {
+  animation: firePulse 2s ease-in-out infinite;
+}
+
+/* Ocultar hint de teclado en móvil */
+@media (hover: none) and (pointer: coarse) {
+  .controls-hint { display: none; }
+}
+
+/* === SELECTOR DE NAVE (lobby) === */
+#mp-menu .menu-box { max-height: 96%; overflow-y: auto; }   /* celular en horizontal: que el lobby haga scroll */
+.btn:disabled { opacity: 0.4; cursor: default; pointer-events: none; }
+
+#selector-nave { margin: 10px 0 4px; }
+.nave-titulo { font-family: 'IM Fell English SC', serif; color: var(--oro-palido); letter-spacing: 0.08em; }
+.nave-selector { display: flex; align-items: center; justify-content: center; gap: 6px; }
+.nave-flecha { padding: 8px 12px; margin: 0; }
+.nave-ficha { width: 150px; }
+#nave-img {
+  display: block;
+  width: 64px; height: 64px;
+  object-fit: contain;
+  margin: 4px auto 0;
+  filter: drop-shadow(0 0 8px var(--nave-color, #ffb300));
+}
+#nave-nombre {
+  font-family: 'IM Fell English SC', serif;
+  color: var(--oro-viejo);
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  margin-top: 2px;
+}
+#nave-stats {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 4px 10px;
+  align-items: center;
+  max-width: 300px;
+  margin: 8px auto 0;
+  text-align: left;
+  font-size: 0.8em;
+}
+.stat-label { font-family: 'IM Fell English SC', serif; color: var(--oro-palido); letter-spacing: 0.08em; }
+.stat-barra { height: 7px; background: rgba(0,0,0,0.5); border: 1px solid var(--sepia-claro); }
+.stat-barra i { display: block; height: 100%; background: linear-gradient(90deg, var(--sepia-claro), var(--oro-viejo)); }
+
+/* === TINTE AMARILLO ===
+   Cuando los dos jugadores eligen la misma nave, la del cliente (P2) se pinta de amarillo.
+   El filtro va en la imagen (no en el contenedor): el contenedor ya usa `filter` para el destello de daño. */
+.nave-container.tinte-amarillo .cohete,
+.nave-container.tinte-amarillo .fuego,
+.proyectil.tinte-amarillo {
+  filter: sepia(1) saturate(3) hue-rotate(14deg) brightness(1.3);
+}

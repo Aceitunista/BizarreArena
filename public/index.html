@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Arena 1v1 LAN</title>
+  <link rel="icon" href="pelota.webp" type="image/png">
+  <link rel="stylesheet" href="estilo.css">
+</head>
+<body>
+  <!-- Fluido WebGL (detrás de la arena) -->
+  <canvas id="fluid-canvas"></canvas>
+
+  <!-- ARENA: 1280x720 lógicos, se escala a la ventana manteniendo proporción -->
+  <div id="arena" hidden>
+    <div id="nave-p1" class="nave-container">
+      <img class="cohete" src="atom.png" alt="P1">
+      <img class="fuego" src="destello.png" alt="">
+    </div>
+    <div id="nave-p2" class="nave-container">
+      <img class="cohete" src="prototype.png" alt="P2">
+      <img class="fuego" src="destello_verde.png" alt="">
+    </div>
+  </div>
+
+  <!-- HUD -->
+  <div id="hud" hidden>
+    <div class="hud-player" id="hud-p1">
+      <div class="player-label" id="label-p1">P1</div>
+      <div class="hearts" id="hearts-p1">❤️❤️❤️</div>
+      <div class="controls-hint">WASD / Flechas · Espacio</div>
+    </div>
+    <div class="hud-center">
+      <div id="round-label">ARENA 1v1</div>
+    </div>
+    <div class="hud-player" id="hud-p2">
+      <div class="player-label" id="label-p2">P2</div>
+      <div class="hearts" id="hearts-p2">❤️❤️❤️</div>
+      <div class="controls-hint">WASD / Flechas · Espacio</div>
+    </div>
+  </div>
+
+  <!-- LOBBY LAN -->
+  <div id="mp-menu">
+    <div class="menu-box">
+      <h1>Arena 1v1 · LAN</h1>
+
+      <label class="campo">
+        <span>Tu nombre</span>
+        <input id="nombre" type="text" maxlength="16" placeholder="Jugador" autocomplete="off">
+      </label>
+
+      <!-- Selector de nave (se elige acá, no en combate) -->
+      <div id="selector-nave">
+        <div class="nave-titulo">Tu nave</div>
+        <div class="nave-selector">
+          <button id="nave-prev" class="btn nave-flecha" aria-label="Nave anterior">◀</button>
+          <div class="nave-ficha">
+            <img id="nave-img" alt="">
+            <div id="nave-nombre"></div>
+          </div>
+          <button id="nave-next" class="btn nave-flecha" aria-label="Nave siguiente">▶</button>
+        </div>
+        <div id="nave-stats"></div>
+      </div>
+
+      <div class="acciones">
+        <button id="btn-crear" class="btn">⚔ Crear sala</button>
+        <button id="btn-cancelar" class="btn" hidden>✕ Cancelar sala</button>
+      </div>
+
+      <div id="bloque-salas">
+        <h2>Salas en la red</h2>
+        <ul id="lista-salas"></ul>
+      </div>
+
+      <p id="status-text"></p>
+    </div>
+  </div>
+
+  <!-- FIN DE PARTIDA -->
+  <div id="win-screen">
+    <div class="menu-box" id="win-box">
+      <h1 id="win-text"></h1>
+      <button id="restart-btn" class="btn">Volver al lobby</button>
+    </div>
+  </div>
+
+  <!-- CONTROLES TÁCTILES (joystick vintage — solo en móvil) -->
+  <div id="mobile-controls">
+    <div id="joystick-zone">
+      <div id="joystick-label">MOVE</div>
+      <div id="joystick-base">
+        <div id="joystick-knob"></div>
+      </div>
+    </div>
+    <div id="action-buttons">
+      <button id="btn-fire" class="mobile-btn fire-btn" aria-label="Disparar">⚡</button>
+    </div>
+  </div>
+
+  <!-- socket.io lo sirve el propio servidor (funciona sin internet) -->
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="arena-core.js"></script>
+  <script src="fluid.js"></script>
+  <script src="script.js"></script>
+</body>
+</html>
