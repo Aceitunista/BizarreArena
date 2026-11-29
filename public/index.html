@@ -28,7 +28,9 @@
     <div class="hud-player" id="hud-p1">
       <div class="player-label" id="label-p1">P1</div>
       <div class="hearts" id="hearts-p1">❤️❤️❤️</div>
-      <div class="controls-hint">WASD / Flechas · Espacio</div>
+      <div class="carga-barra" id="carga-p1"><i></i></div>
+      <div class="especial-nombre" id="esp-p1"></div>
+      <div class="controls-hint">WASD / Flechas · Espacio · E</div>
     </div>
     <div class="hud-center">
       <div id="round-label">ARENA 1v1</div>
@@ -36,7 +38,9 @@
     <div class="hud-player" id="hud-p2">
       <div class="player-label" id="label-p2">P2</div>
       <div class="hearts" id="hearts-p2">❤️❤️❤️</div>
-      <div class="controls-hint">WASD / Flechas · Espacio</div>
+      <div class="carga-barra" id="carga-p2"><i></i></div>
+      <div class="especial-nombre" id="esp-p2"></div>
+      <div class="controls-hint">WASD / Flechas · Espacio · E</div>
     </div>
   </div>
 
@@ -62,6 +66,7 @@
           <button id="nave-next" class="btn nave-flecha" aria-label="Nave siguiente">▶</button>
         </div>
         <div id="nave-stats"></div>
+        <div id="nave-especial"></div>
       </div>
 
       <div class="acciones">
@@ -95,13 +100,15 @@
       </div>
     </div>
     <div id="action-buttons">
-      <button id="btn-fire" class="mobile-btn fire-btn" aria-label="Disparar">⚡</button>
+      <button id="btn-special" class="mobile-btn special-btn" aria-label="Disparo cargado">spec</button>
+      <button id="btn-fire" class="mobile-btn fire-btn" aria-label="Disparar">shot</button>
     </div>
   </div>
 
   <!-- socket.io lo sirve el propio servidor (funciona sin internet) -->
   <script src="/socket.io/socket.io.js"></script>
   <script src="arena-core.js"></script>
+  <script src="skins.js"></script>
   <script src="fluid.js"></script>
   <script src="script.js"></script>
 </body>

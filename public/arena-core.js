@@ -38,11 +38,59 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     cadencia:   200,   // ms mínimos entre disparos (menos = dispara más seguido)
     vida:       3,     // corazones
     danio:      1,     // corazones que quita cada proyectil
+    especial:   null,  // disparo cargado: { tipo, carga (ms para llenar la barra), ...parámetros } — ver skins.js
   });
   const resolverStats = (lista, skin) => Object.freeze({ ...STATS_BASE, ...((lista && lista[skin]) || {}) });
 
   // Diferencia angular más corta de a → b, en (-180, 180]
   const difAngulo = (a, b) => (((b - a + 540) % 360) + 360) % 360 - 180;
+
+  const norm = (v, m) => ((v % m) + m) % m;
+
+  /*
+  Tramos visibles de un rayo que sale de (x, y) y, al salirse por un borde de la
+  arena, reaparece por el borde opuesto (wraparound) hasta gastar su `largo`.
+  Devuelve [{x1, y1, x2, y2}, ...] en coordenadas de la arena. Lo usa el cliente para dibujar.
+  */
+  function segmentosRayo(x, y, angulo, largo) {
+    const { ARENA_W: W, ARENA_H: H } = CONST;
+    const rad = angulo * Math.PI / 180;
+    const ux = Math.sin(rad), uy = -Math.cos(rad);
+    const segs = [];
+    x = norm(x, W); y = norm(y, H);
+    let resto = largo;
+    for (let i = 0; i < 16 && resto > 0.5; i++) {            // tope por seguridad
+      const tx = ux >  1e-9 ? (W - x) / ux : ux < -1e-9 ? -x / ux : Infinity;   // distancia al borde en X
+      const ty = uy >  1e-9 ? (H - y) / uy : uy < -1e-9 ? -y / uy : Infinity;   // distancia al borde en Y
+      const t  = Math.min(tx, ty, resto);
+      segs.push({ x1: x, y1: y, x2: x + ux * t, y2: y + uy * t });
+      resto -= t;
+      x += ux * t; y += uy * t;
+      if (t === tx) x = ux > 0 ? 0 : W;                       // reaparece del otro lado
+      if (t === ty) y = uy > 0 ? 0 : H;
+    }
+    return segs;
+  }
+
+  // ¿El círculo (cx, cy, r) toca el rayo? Se "despliega" el rayo en línea recta y se
+  // prueban las copias de la nave desplazadas un múltiplo del tamaño de la arena.
+  function rayoToca(rayo, cx, cy, r) {
+    const { ARENA_W: W, ARENA_H: H } = CONST;
+    const rad = rayo.angulo * Math.PI / 180;
+    const ux = Math.sin(rad), uy = -Math.cos(rad);
+    const alcance = r + rayo.ancho / 2;
+    const nx = Math.ceil(rayo.largo / W) + 1;
+    const ny = Math.ceil(rayo.largo / H) + 1;
+    for (let kx = -nx; kx <= nx; kx++) {
+      for (let ky = -ny; ky <= ny; ky++) {
+        const px = cx + kx * W - rayo.x;
+        const py = cy + ky * H - rayo.y;
+        const t  = Math.max(0, Math.min(rayo.largo, px * ux + py * uy));   // punto más cercano sobre el rayo
+        if (Math.hypot(px - ux * t, py - uy * t) < alcance) return true;
+      }
+    }
+    return false;
+  }
 
   function crearJugador(x, y, angulo, skinActual, stats) {
     return {
@@ -57,6 +105,8 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       ultimoDisparo: -Infinity,
       invulnerable: false,
       invulnerableHasta: 0,
+      carga: 0,                                                    // ticks acumulados del disparo cargado
+      cargaMax: stats.especial ? aTicks(stats.especial.carga) : 0, // 0 = esta nave no tiene especial
     };
   }
 
@@ -83,8 +133,13 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         p2: crearJugador(CONST.ARENA_W * 0.75, CONST.ARENA_H / 2, 270, skinP2, resolverStats(opts.stats, skinP2)),
       };
       this.proyectiles = [];
+      this.rayos = [];          // láseres del disparo cargado (duran unos ticks, quietos en su lugar)
+      this.zonas = [];          // nubes tóxicas
       this.proximoId = 0;
       this.proximoItemId = 0;
+      this.proximoRafaga = 0;
+      this.proximoRayoId = 0;
+      this.proximoZonaId = 0;
       this.item = null;
       this.itemExpira = 0;      // en ticks
       this.terminado = false;
@@ -102,6 +157,99 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         y: ITEM_MARGEN + this.random() * (ARENA_H - ITEM_MARGEN * 2),
       };
       this.itemExpira = this.ticks + aTicks(ITEM_DURACION);
+    }
+
+    /** Quita vida. `invul` = true da el parpadeo de invulnerabilidad (el veneno no lo da). */
+    _danar(rol, cantidad, eventos, invul = true) {
+      const j = this.jugadores[rol];
+      j.hp = Math.max(0, j.hp - cantidad);
+      if (invul) {
+        j.invulnerable = true;
+        j.invulnerableHasta = this.ticks + aTicks(CONST.INVULNERABILIDAD);
+      }
+      eventos.push({ tipo: 'evento_danio', playerId: rol });
+    }
+
+    // ── DISPARO CARGADO ─────────────────────────────────────────────────────
+    // Cada tipo se define en skins.js (stats.especial.tipo). Para agregar uno nuevo:
+    // un método _loQueSea() acá y una línea en este switch.
+    _lanzarEspecial(rol, j) {
+      const cfg = j.stats.especial;
+      switch (cfg.tipo) {
+        case 'escopeta': this._escopeta(rol, j, cfg); return true;
+        case 'laser':    this._laser(rol, j, cfg);    return true;
+        case 'nube':     this._nube(rol, j, cfg);     return true;
+      }
+      return false;
+    }
+
+    // Abanico de perdigones de corto alcance. Toda la ráfaga pega UNA sola vez (el primer
+    // perdigón que toca borra el resto), así que el daño es el de `cfg.danio` pase lo que pase.
+    _escopeta(rol, j, cfg) {
+      const n        = cfg.perdigones ?? 7;
+      const apertura = cfg.apertura ?? 36;                       // grados de lado a lado
+      const vida     = Math.round((cfg.alcance ?? 420) / j.stats.velDisparo);   // ticks de vuelo
+      const rafaga   = this.proximoRafaga++;
+      for (let i = 0; i < n; i++) {
+        const frac = n === 1 ? 0 : i / (n - 1) - 0.5;            // -0.5 … +0.5
+        const ang  = j.anguloObjetivo + frac * apertura + (this.random() - 0.5) * 4;
+        const rad  = ang * Math.PI / 180;
+        const vel  = j.stats.velDisparo * (0.9 + this.random() * 0.2);
+        this.proyectiles.push({
+          id: this.proximoId++,
+          ownerRol: rol,
+          x: j.x + Math.sin(rad) * CONST.RADIO,
+          y: j.y - Math.cos(rad) * CONST.RADIO,
+          dx:  Math.sin(rad) * vel,
+          dy: -Math.cos(rad) * vel,
+          danio: cfg.danio ?? j.stats.danio * 2,
+          angulo: ang,
+          skinActual: j.skinActual,
+          rafaga,
+          escala: 0.5,                                           // perdigón: sprite a la mitad
+          expira: this.ticks + vida,
+        });
+      }
+    }
+
+    // Rayo largo que, al salirse de la arena, reaparece por el lado opuesto.
+    // Queda quieto donde se disparó unos ticks y daña una vez a quien toque.
+    _laser(rol, j, cfg) {
+      const rad = j.anguloObjetivo * Math.PI / 180;
+      const dur = aTicks(cfg.duracion ?? 350);
+      this.rayos.push({
+        id: this.proximoRayoId++,
+        ownerRol: rol,
+        x: norm(j.x + Math.sin(rad) * CONST.RADIO, CONST.ARENA_W),
+        y: norm(j.y - Math.cos(rad) * CONST.RADIO, CONST.ARENA_H),
+        angulo: j.anguloObjetivo,
+        largo: cfg.largo ?? 1700,
+        ancho: cfg.ancho ?? 28,
+        danio: cfg.danio ?? j.stats.danio * 2,
+        skinActual: j.skinActual,
+        expira: this.ticks + dur,
+        duracion: dur,
+        golpeo: false,
+      });
+    }
+
+    // Nube en el lugar donde está la nave: ralentiza y envenena al RIVAL que entre.
+    _nube(rol, j, cfg) {
+      const dur = aTicks(cfg.duracion ?? 6000);
+      this.zonas = this.zonas.filter(z => z.ownerRol !== rol);   // una sola nube por jugador
+      this.zonas.push({
+        id: this.proximoZonaId++,
+        ownerRol: rol,
+        x: j.x, y: j.y,
+        radio: cfg.radio ?? 110,
+        danio: cfg.danio ?? 1,
+        intervalo: aTicks(cfg.intervalo ?? 800),                 // ticks entre cada "mordida" de veneno
+        lentitud: cfg.lentitud ?? 0.55,                          // multiplicador de velocidad dentro
+        skinActual: j.skinActual,
+        expira: this.ticks + dur,
+        duracion: dur,
+        proxDano: 0,
+      });
     }
 
     /** Aplica un input. Devuelve la lista de eventos generados. */
@@ -133,6 +281,14 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
           });
           eventos.push({ tipo: 'evento_disparo', playerId: rol });
         }
+
+        // Disparo cargado: solo si la barra está llena (se llena sola con el tiempo)
+        if (tecla === 'especial' && j.cargaMax > 0 && j.carga >= j.cargaMax) {
+          if (this._lanzarEspecial(rol, j)) {
+            j.carga = 0;
+            eventos.push({ tipo: 'evento_especial', playerId: rol, especial: j.stats.especial.tipo });
+          }
+        }
       }
 
       if (tipo === 'keyup') {
@@ -158,11 +314,22 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         this.proximoSpawn += aTicks(CONST.ITEM_INTERVALO);
       }
       if (this.item && this.ticks >= this.itemExpira) this.item = null;
+      this.rayos = this.rayos.filter(r => this.ticks < r.expira);
+      this.zonas = this.zonas.filter(z => this.ticks < z.expira);
 
       // 1. FÍSICA ───────────────────────────────────────────────────────────
       for (const rol of ['p1', 'p2']) {
         const j = this.jugadores[rol];
         const k = j.teclas;
+
+        // Barra del disparo cargado
+        if (j.cargaMax && j.carga < j.cargaMax) j.carga++;
+
+        // Dentro de una nube enemiga la nave va más lenta
+        let lento = 1;
+        for (const z of this.zonas) {
+          if (z.ownerRol !== rol && Math.hypot(j.x - z.x, j.y - z.y) < z.radio) lento = Math.min(lento, z.lentitud);
+        }
 
         // Dirección de 8 vías: teclas opuestas se cancelan, y la diagonal se
         // normaliza para no ir más rápido que en línea recta.
@@ -172,8 +339,8 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
 
         if (j.moviendo) {
           const n = Math.hypot(dx, dy);                       // 1 o √2
-          j.vx = (dx / n) * j.stats.velocidad;
-          j.vy = (dy / n) * j.stats.velocidad;
+          j.vx = (dx / n) * j.stats.velocidad * lento;
+          j.vy = (dy / n) * j.stats.velocidad * lento;
           // 0° = arriba, 90° = derecha, 180° = abajo, 270° = izquierda
           j.anguloObjetivo = ((Math.atan2(dx, -dy) * 180 / Math.PI) + 360) % 360;
         } else {
@@ -202,6 +369,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       this.proyectiles = this.proyectiles.filter(p => {
         p.x += p.dx;
         p.y += p.dy;
+        if (p.expira !== undefined && this.ticks >= p.expira) return false;   // perdigones: alcance limitado
         return p.x >= 0 && p.x <= ARENA_W && p.y >= 0 && p.y <= ARENA_H;
       });
 
@@ -211,20 +379,40 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         const def = this.jugadores[rolDefensor];
         if (def.invulnerable) continue;
 
+        const rafagasGolpeadas = new Set();      // una ráfaga de escopeta pega una sola vez
         this.proyectiles = this.proyectiles.filter(p => {
           if (p.ownerRol !== rolAtacante) return true;
           // Si ya fue golpeado en este mismo tick, no se vuelve a dañar
           if (def.invulnerable) return true;
           const d = Math.hypot(p.x - def.x, p.y - def.y);
           if (d < RADIO * 1.8) {
-            def.hp = Math.max(0, def.hp - p.danio);
-            def.invulnerable = true;
-            def.invulnerableHasta = this.ticks + aTicks(CONST.INVULNERABILIDAD);
-            eventos.push({ tipo: 'evento_danio', playerId: rolDefensor });
+            this._danar(rolDefensor, p.danio, eventos);
+            if (p.rafaga !== undefined) rafagasGolpeadas.add(p.rafaga);
             return false;
           }
           return true;
         });
+        if (rafagasGolpeadas.size) this.proyectiles = this.proyectiles.filter(p => !rafagasGolpeadas.has(p.rafaga));
+      }
+
+      // 3b. RAYOS (láser) y NUBES (veneno) ─────────────────────────────────
+      for (const r of this.rayos) {
+        const rolDef = r.ownerRol === 'p1' ? 'p2' : 'p1';
+        const def = this.jugadores[rolDef];
+        if (r.golpeo || def.invulnerable || def.hp <= 0) continue;
+        if (rayoToca(r, def.x, def.y, RADIO)) {
+          r.golpeo = true;
+          this._danar(rolDef, r.danio, eventos);
+        }
+      }
+      for (const z of this.zonas) {
+        const rolDef = z.ownerRol === 'p1' ? 'p2' : 'p1';
+        const def = this.jugadores[rolDef];
+        if (def.hp <= 0 || this.ticks < z.proxDano) continue;
+        if (Math.hypot(def.x - z.x, def.y - z.y) < z.radio) {
+          this._danar(rolDef, z.danio, eventos, false);          // el veneno no da invulnerabilidad
+          z.proxDano = this.ticks + z.intervalo;
+        }
       }
 
       // 4. PICKUP de ítem ───────────────────────────────────────────────────
@@ -262,6 +450,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         acelera: j.moviendo,
         skinActual: j.skinActual,
         invulnerable: j.invulnerable,
+        carga: j.cargaMax ? Math.floor(100 * j.carga / j.cargaMax) / 100 : 0,   // 0…1 (1 = lista)
       });
       return {
         n: this.ticks,
@@ -269,7 +458,17 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         p2: sj(this.jugadores.p2),
         proyectiles: this.proyectiles.map(p => ({
           id: p.id, x: r(p.x), y: r(p.y), angulo: p.angulo,
-          ownerRol: p.ownerRol, skinActual: p.skinActual,
+          ownerRol: p.ownerRol, skinActual: p.skinActual, escala: p.escala || 1,
+        })),
+        rayos: this.rayos.map(q => ({
+          id: q.id, x: r(q.x), y: r(q.y), angulo: q.angulo, largo: q.largo, ancho: q.ancho,
+          ownerRol: q.ownerRol, skinActual: q.skinActual,
+          vida: Math.round(100 * (q.expira - this.ticks) / q.duracion) / 100,   // 1 → 0
+        })),
+        zonas: this.zonas.map(z => ({
+          id: z.id, x: r(z.x), y: r(z.y), radio: z.radio,
+          ownerRol: z.ownerRol, skinActual: z.skinActual,
+          vida: Math.round(100 * (z.expira - this.ticks) / z.duracion) / 100,
         })),
         item: this.item ? { id: this.item.id, x: r(this.item.x), y: r(this.item.y) } : null,
       };
@@ -299,6 +498,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       acelera: b.acelera,
       skinActual: b.skinActual,
       invulnerable: b.invulnerable,
+      carga: b.carga,
     };
   }
 
@@ -313,6 +513,8 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         return q ? { ...p, x: lerp(q.x, p.x, f), y: lerp(q.y, p.y, f) } : p;
       }),
       item: B.item,
+      rayos: B.rayos,
+      zonas: B.zonas,
     };
   }
 
@@ -353,5 +555,5 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     }
   }
 
-  return { CONST, STATS_BASE, DT_MS, ArenaSim, BufferSnapshots };
+  return { CONST, STATS_BASE, DT_MS, ArenaSim, BufferSnapshots, segmentosRayo };
 }));

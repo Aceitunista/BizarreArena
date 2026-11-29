@@ -1,15 +1,18 @@
 /*
 ==============================================================================
-ARENA 1v1 LAN — Servidor de lobby + relé
+ARENA 1v1 — Servidor autoritativo
 ==============================================================================
-Este servidor YA NO ejecuta el juego. Hace tres cosas:
-  1. Sirve la página (carpeta /public) para que todos entren por la misma URL.
-  2. Mantiene la lista de salas abiertas en la red.
-  3. Reenvía mensajes entre el HOST (quien creó la sala, y que procesa toda la
-     partida en su navegador) y el INVITADO (que solo manda inputs y dibuja).
+El servidor EJECUTA la partida:
+  · Por cada sala crea una simulación (ArenaSim, de public/arena-core.js) y la
+    avanza a 60 ticks por segundo.
+  · Los jugadores solo mandan inputs (teclas); el servidor los aplica, y manda
+    a los dos el estado resultante (snapshots) y los eventos (disparo, daño...).
+  · Nadie puede hacer trampa desde su navegador y los dos jugadores tienen la
+    misma latencia (un viaje de ida y vuelta al servidor).
+
+También sirve la página (carpeta /public) y mantiene la lista de salas.
 
 Uso:   npm install   →   npm start
-Luego los demás abren  http://<IP-de-esta-PC>:3000  (la IP se imprime al iniciar)
 ==============================================================================
 */
 'use strict';
@@ -20,33 +23,48 @@ const os         = require('os');
 const path       = require('path');
 const { Server } = require('socket.io');
 
+// Núcleo compartido con el navegador (mismos archivos que carga la página)
+const { ArenaSim, DT_MS } = require('./public/arena-core.js');
+const SKINS               = require('./public/skins.js');
+const STATS               = SKINS.map(s => s.stats);
+
+// ── Ajustes ───────────────────────────────────────────────────────────────────
+const PORT              = process.env.PORT || 3000;
+const MAX_SALAS         = 200;     // tope de salas simultáneas (protege la memoria/CPU)
+const MAX_INPUTS_X_SEG  = 120;     // por jugador; un humano no llega ni a 20
+const ENVIAR_CADA       = 1;       // ticks entre snapshots (1 = 60/s; 2 = 30/s usa la mitad de ancho de banda)
+const INTERVALO_MS      = 8;       // cada cuánto se revisa si toca avanzar la simulación
+
 const app    = express();
 const server = http.createServer(app);
-// Mismo origen (la página la sirve este mismo servidor) → no hace falta CORS
-const io = new Server(server, { pingInterval: 5000, pingTimeout: 10000 });
+// Mismo origen (este servidor sirve la página) → no hace falta CORS.
+// maxHttpBufferSize chico: el cliente solo manda mensajes diminutos.
+const io = new Server(server, { pingInterval: 5000, pingTimeout: 10000, maxHttpBufferSize: 1e4 });
 
 app.use(express.static(path.join(__dirname, 'public')));
-app.get('/health', (_req, res) => res.send('Arena 1v1 LAN OK'));
+app.get('/health', (_req, res) => res.send('Arena 1v1 OK'));
 
-// ── Validación de inputs que el invitado manda al host ────────────────────────
+// ── Validación de inputs ──────────────────────────────────────────────────────
 const TIPOS  = new Set(['keydown', 'keyup']);
-const TECLAS = new Set(['izq', 'der', 'arriba', 'abajo', 'disparar']);
+// Teclas lógicas que acepta la simulación (ver ArenaSim.input en arena-core.js).
+// Si agregás una acción nueva en el núcleo, agregala también acá o el servidor la descarta.
+const TECLAS = new Set(['izq', 'der', 'arriba', 'abajo', 'disparar', 'especial']);
+const teclasAvisadas = new Set();   // para avisar UNA vez por cada tecla rechazada (ayuda a depurar)
 
 // ── Estado ────────────────────────────────────────────────────────────────────
-// sala = { id, nombreHost, host: Socket, nombreInvitado, invitado: Socket|null }
-const salas        = new Map();   // roomId   → sala
-const salaPorSock  = new Map();   // socketId → roomId
+// sala = { id, p1: Socket, nombreP1, skinP1, p2: Socket|null, nombreP2, skinP2, sim, timer }
+const salas       = new Map();       // roomId   → sala
+const salaPorSock = new Map();       // socketId → roomId
+const limites     = new WeakMap();   // socket   → { ventana, n }  (anti-spam de inputs)
 
 function limpiarNombre(n) {
   const s = String(n == null ? '' : n).replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, 16);
   return s || 'Jugador';
 }
 
-// La nave se elige en el lobby. El servidor solo valida que sea un índice razonable;
-// la tabla de stats vive en el cliente del host (script.js → skins[i].stats).
-const MAX_SKINS = 16;
+// La nave se elige en el lobby; el índice debe existir en skins.js
 function limpiarSkin(s) {
-  return Number.isInteger(s) && s >= 0 && s < MAX_SKINS ? s : 0;
+  return Number.isInteger(s) && s >= 0 && s < SKINS.length ? s : 0;
 }
 
 function nuevoCodigo() {
@@ -60,16 +78,86 @@ function nuevoCodigo() {
 
 // Solo salas esperando rival
 function listaSalas() {
-  return [...salas.values()]
-    .filter(s => !s.invitado)
-    .map(s => ({ id: s.id, nombre: s.nombreHost }));
+  return [...salas.values()].filter(s => !s.p2).map(s => ({ id: s.id, nombre: s.nombreP1 }));
 }
 function publicarSalas() { io.to('lobby').emit('salas', listaSalas()); }
 
 function contexto(socket) {
   const sala = salas.get(salaPorSock.get(socket.id));
   if (!sala) return null;
-  return { sala, esHost: sala.host.id === socket.id };
+  return { sala, rol: sala.p1.id === socket.id ? 'p1' : 'p2' };
+}
+
+function permitirInput(socket) {
+  const ahora = Date.now();
+  let l = limites.get(socket);
+  if (!l || ahora - l.ventana >= 1000) { l = { ventana: ahora, n: 0 }; limites.set(socket, l); }
+  return ++l.n <= MAX_INPUTS_X_SEG;
+}
+
+// ── Partida ───────────────────────────────────────────────────────────────────
+function emitirAmbos(sala, evento, data) {
+  sala.p1.emit(evento, data);
+  if (sala.p2) sala.p2.emit(evento, data);
+}
+
+function emitirEventos(sala, eventos) {
+  for (const ev of eventos) emitirAmbos(sala, 'game_event', ev);
+}
+
+function detenerPartida(sala) {
+  if (sala.timer) { clearInterval(sala.timer); sala.timer = null; }
+}
+
+function iniciarPartida(sala) {
+  sala.sim = new ArenaSim({
+    skins: { p1: sala.skinP1, p2: sala.skinP2 },
+    stats: STATS,
+  });
+
+  let ultimo = performance.now();
+  let acum = 0;
+  let ticksSinEnviar = 0;
+
+  sala.timer = setInterval(() => {
+    const ahora = performance.now();
+    acum += Math.min(ahora - ultimo, 100);      // tope: tras una pausa larga no "recupera" de golpe
+    ultimo = ahora;
+
+    const sim = sala.sim;
+    const eventos = [];
+    let ticks = 0;
+    while (acum >= DT_MS && !sim.terminado) {
+      eventos.push(...sim.tick());
+      acum -= DT_MS;
+      ticks++;
+    }
+    if (!ticks) return;
+
+    emitirEventos(sala, eventos);
+
+    ticksSinEnviar += ticks;
+    if (ticksSinEnviar >= ENVIAR_CADA || sim.terminado) {
+      ticksSinEnviar = 0;
+      const snap = sim.snapshot();
+      // Volátil: si la red del jugador se atrasa, se descarta en vez de acumularse
+      sala.p1.volatile.emit('sync_estado', snap);
+      sala.p2.volatile.emit('sync_estado', snap);
+    }
+
+    if (sim.terminado) {
+      emitirAmbos(sala, 'game_over', { ganador: sim.ganador });
+      detenerPartida(sala);
+      console.log(`[FIN] ${sala.id}  ganador: ${sim.ganador || 'empate'}`);
+    }
+  }, INTERVALO_MS);
+}
+
+function cerrarSala(sala) {
+  detenerPartida(sala);
+  salas.delete(sala.id);
+  salaPorSock.delete(sala.p1.id);
+  if (sala.p2) salaPorSock.delete(sala.p2.id);
 }
 
 // ── Conexiones ────────────────────────────────────────────────────────────────
@@ -80,108 +168,97 @@ io.on('connection', socket => {
 
   socket.on('listar_salas', () => socket.emit('salas', listaSalas()));
 
-  // ── Crear sala (este jugador será el HOST) ──────────────────────────────────
+  // ── Crear sala (este jugador será P1) ───────────────────────────────────────
   socket.on('crear_sala', data => {
     if (salaPorSock.has(socket.id)) return;
+    if (salas.size >= MAX_SALAS) {
+      socket.emit('error_sala', { mensaje: 'El servidor está lleno. Probá en un rato.' });
+      return;
+    }
     const id   = nuevoCodigo();
     const sala = {
       id,
-      nombreHost: limpiarNombre(data && data.nombre),
-      skinHost: limpiarSkin(data && data.skin),
-      host: socket,
-      nombreInvitado: null,
-      skinInvitado: 0,
-      invitado: null,
+      p1: socket, nombreP1: limpiarNombre(data && data.nombre), skinP1: limpiarSkin(data && data.skin),
+      p2: null,   nombreP2: null,                               skinP2: 0,
+      sim: null, timer: null,
     };
     salas.set(id, sala);
     salaPorSock.set(socket.id, id);
     socket.leave('lobby');
     socket.emit('sala_creada', { roomId: id });
     publicarSalas();
-    console.log(`[SALA] ${id} creada por ${sala.nombreHost}`);
+    console.log(`[SALA] ${id} creada por ${sala.nombreP1}`);
   });
 
-  // ── El host cancela su sala mientras espera ────────────────────────────────
+  // ── El creador cancela su sala mientras espera ──────────────────────────────
   socket.on('cerrar_sala', () => {
     const ctx = contexto(socket);
-    if (!ctx || !ctx.esHost || ctx.sala.invitado) return;
-    salas.delete(ctx.sala.id);
-    salaPorSock.delete(socket.id);
+    if (!ctx || ctx.rol !== 'p1' || ctx.sala.p2) return;
+    cerrarSala(ctx.sala);
     socket.join('lobby');
     publicarSalas();
-    console.log(`[SALA] ${ctx.sala.id} cerrada por el host`);
+    console.log(`[SALA] ${ctx.sala.id} cerrada por su creador`);
   });
 
-  // ── Unirse a una sala (este jugador será el INVITADO) ──────────────────────
+  // ── Unirse a una sala (este jugador será P2) → arranca la partida ───────────
   socket.on('unirse_sala', data => {
     if (salaPorSock.has(socket.id)) return;
     const sala = salas.get(data && data.roomId);
-    if (!sala || sala.invitado) {
+    if (!sala || sala.p2) {
       socket.emit('error_sala', { mensaje: 'Esa sala ya no está disponible.' });
       publicarSalas();
       return;
     }
-    sala.invitado       = socket;
-    sala.nombreInvitado = limpiarNombre(data.nombre);
-    sala.skinInvitado   = limpiarSkin(data.skin);
+    sala.p2       = socket;
+    sala.nombreP2 = limpiarNombre(data.nombre);
+    sala.skinP2   = limpiarSkin(data.skin);
     salaPorSock.set(socket.id, sala.id);
     socket.leave('lobby');
 
-    const nombres = { p1: sala.nombreHost, p2: sala.nombreInvitado };
-    const skins   = { p1: sala.skinHost,   p2: sala.skinInvitado };
-    sala.host.emit('partida_iniciada',   { roomId: sala.id, rol: 'p1', host: true,  nombres, skins });
-    sala.invitado.emit('partida_iniciada', { roomId: sala.id, rol: 'p2', host: false, nombres, skins });
+    const nombres = { p1: sala.nombreP1, p2: sala.nombreP2 };
+    const skins   = { p1: sala.skinP1,   p2: sala.skinP2 };
+    sala.p1.emit('partida_iniciada', { roomId: sala.id, rol: 'p1', nombres, skins });
+    sala.p2.emit('partida_iniciada', { roomId: sala.id, rol: 'p2', nombres, skins });
     publicarSalas();
-    console.log(`[PARTIDA] ${sala.id}  ${nombres.p1} (host) vs ${nombres.p2}`);
+    iniciarPartida(sala);
+    console.log(`[PARTIDA] ${sala.id}  ${nombres.p1} vs ${nombres.p2}`);
   });
 
-  // ── Relé INVITADO → HOST: inputs ───────────────────────────────────────────
+  // ── Inputs de los jugadores → simulación ────────────────────────────────────
   socket.on('input', data => {
     const ctx = contexto(socket);
-    if (!ctx || ctx.esHost || !data) return;
-    if (!TIPOS.has(data.tipo) || !TECLAS.has(data.tecla)) return;
-    ctx.sala.host.emit('input', { tipo: data.tipo, tecla: data.tecla });
+    if (!ctx || !ctx.sala.sim || !data) return;
+    if (!TIPOS.has(data.tipo) || !TECLAS.has(data.tecla)) {
+      const k = String(data.tipo) + ':' + String(data.tecla).slice(0, 20);
+      if (!teclasAvisadas.has(k) && teclasAvisadas.size < 50) {
+        teclasAvisadas.add(k);
+        console.warn(`[input descartado] ${k} (no está en TIPOS/TECLAS de server.js)`);
+      }
+      return;
+    }
+    if (!permitirInput(socket)) return;
+    emitirEventos(ctx.sala, ctx.sala.sim.input(ctx.rol, data.tipo, data.tecla));
   });
-
-  // ── Relé HOST → INVITADO: estado (volátil: si se atrasa, se descarta) ──────
-  socket.on('sync_estado', estado => {
-    const ctx = contexto(socket);
-    if (!ctx || !ctx.esHost || !ctx.sala.invitado) return;
-    ctx.sala.invitado.volatile.emit('sync_estado', estado);
-  });
-
-  // ── Relé HOST → INVITADO: eventos puntuales y fin de partida (fiables) ─────
-  for (const evento of ['game_event', 'game_over']) {
-    socket.on(evento, data => {
-      const ctx = contexto(socket);
-      if (!ctx || !ctx.esHost || !ctx.sala.invitado) return;
-      ctx.sala.invitado.emit(evento, data);
-    });
-  }
 
   // ── Desconexión ────────────────────────────────────────────────────────────
   socket.on('disconnect', reason => {
     const ctx = contexto(socket);
-    salaPorSock.delete(socket.id);
     if (ctx) {
-      const { sala, esHost } = ctx;
-      const otro = esHost ? sala.invitado : sala.host;
+      const { sala, rol } = ctx;
+      const otro = rol === 'p1' ? sala.p2 : sala.p1;
+      cerrarSala(sala);
       if (otro) {
-        salaPorSock.delete(otro.id);
         otro.join('lobby');
         otro.emit('oponente_desconectado');
       }
-      salas.delete(sala.id);
       publicarSalas();
-      console.log(`[SALA] ${sala.id} cerrada (${esHost ? 'host' : 'invitado'} se fue: ${reason})`);
+      console.log(`[SALA] ${sala.id} cerrada (${rol} se fue: ${reason})`);
     }
     console.log(`[-] ${socket.id} (${reason})`);
   });
 });
 
 // ── Arranque ──────────────────────────────────────────────────────────────────
-const PORT = process.env.PORT || 3000;
-
 function ipsLocales() {
   const ips = [];
   for (const lista of Object.values(os.networkInterfaces())) {
@@ -193,8 +270,15 @@ function ipsLocales() {
 }
 
 server.listen(PORT, '0.0.0.0', () => {
-  console.log('\n🚀  Arena 1v1 LAN en marcha\n');
+  console.log('\n🚀  Arena 1v1 en marcha\n');
   console.log(`    Esta PC:     http://localhost:${PORT}`);
   for (const ip of ipsLocales()) console.log(`    Otros (LAN): http://${ip}:${PORT}`);
   console.log('');
+});
+
+// Render (y otros hosts) mandan SIGTERM al redesplegar: cerrar limpio
+process.on('SIGTERM', () => {
+  console.log('SIGTERM: cerrando...');
+  io.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
 });

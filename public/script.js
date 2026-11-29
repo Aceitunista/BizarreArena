@@ -1,14 +1,12 @@
 'use strict';
 /*
 ==============================================================================
-ARENA 1v1 LAN — Cliente
+ARENA 1v1 — Cliente
 ==============================================================================
-  · HOST      (quien crea la sala): ejecuta la simulación completa (ArenaSim) a
-              60 ticks fijos, y envía el estado al invitado.
-  · INVITADO  (quien se une):       solo manda sus inputs y dibuja el estado
-              que recibe del host. Nunca calcula física → no hay desincronización.
-  · Las DOS pantallas dibujan con el mismo código (interpolando snapshots) y
-    las naves empujan un fluido WebGL local (FluidFX) al moverse.
+  · El SERVIDOR ejecuta la simulación completa (ArenaSim) a 60 ticks y manda el
+    estado a los dos jugadores. Los dos clientes son iguales: mandan sus inputs
+    y dibujan lo que reciben (interpolando snapshots).
+  · Las naves empujan un fluido WebGL local (FluidFX) al moverse.
 ==============================================================================
 */
 
@@ -41,6 +39,7 @@ const reproducirPropulsion = esMobil ? () => {} : crearPool('explosion.wav', 3, 
 const reproducirSonido     = crearPool('explosion.wav', 4, 0.6);
 const reproducirDisparo    = crearPool('missile_launcher.wav', 3, 1.0);
 const reproducirRecolect   = crearPool('coin_recolect_s.wav', 2, 1.0);
+const reproducirEspecial   = crearPool('missile_launcher.wav', 2, 1.0);   // cámbialo por un sonido propio del disparo cargado
 function reproducirMusica() { new Audio('musica.wav').play().catch(() => {}); }
 
 /*
@@ -48,34 +47,15 @@ function reproducirMusica() { new Audio('musica.wav').play().catch(() => {}); }
 CONSTANTES (vienen del núcleo compartido: arena-core.js)
 ==============================================================================
 */
-const { CONST, STATS_BASE, DT_MS, ArenaSim, BufferSnapshots } = ArenaCore;
+const { CONST, STATS_BASE, BufferSnapshots } = ArenaCore;
 const { ARENA_W, ARENA_H, RADIO, ITEM_RADIO } = CONST;
 
 /*
 ==============================================================================
-SKINS — para cambiar las naves después, edita SOLO este arreglo.
-  color: tono con el que esa nave tiñe el fluido al moverse
-  disparoTam: (opcional, 80 por defecto) lado mayor del sprite del proyectil en px; conserva su proporción
-  stats: (opcional) lo que no pongas toma el valor de STATS_BASE (arena-core.js)
-     velocidad  → px por tick al moverse (4.5 ≈ 270 px/s)
-     velDisparo → px por tick del proyectil
-     cadencia   → ms mínimos entre disparos (menos = dispara más rápido)
-     vida       → corazones
-     danio      → corazones que quita cada proyectil
-  La nave se elige en el lobby; la simulación usa estos stats en el HOST.
+SKINS — viven en skins.js (compartido con el servidor, que usa los stats)
 ==============================================================================
 */
-const skins = [
-  // Atom — fusil: equilibrada (stats = los de STATS_BASE)
-  { nombre: 'Atom',       nave: 'riffle_ship.png', destruida: 'riffle_ship_d.png', fuego: 'destello.png',       disparo: 'bullet.png', color: '#ff9a1f', disparoTam: 80,
-    stats: { velocidad: 4.5, velDisparo: 12, cadencia: 200, vida: 3, danio: 1 } },
-  // Prototype — láser: ágil y proyectil rapidísimo, pero frágil
-  { nombre: 'Prototype',  nave: 'laser_ship.png',  destruida: 'laser_ship_d.png',  fuego: 'destello_verde.png', disparo: 'laser.png',  color: '#6200ff', disparoTam: 80,
-    stats: { velocidad: 5.6, velDisparo: 18, cadencia: 140, vida: 2, danio: 1 } },
-  // Toxic Worm — cohete: lenta y resistente, proyectil lento pero pega doble
-  { nombre: 'Toxic Worm', nave: 'rocket_ship.png', destruida: 'rocket_ship_d.png', fuego: 'destello_rosa.png',  disparo: 'rocket.png', color: '#ff4fa8', disparoTam: 80,
-    stats: { velocidad: 3.6, velDisparo: 8,  cadencia: 600, vida: 4, danio: 2 } },
-];
+const skins = ArenaSkins;
 
 /*
 ==============================================================================
@@ -143,6 +123,8 @@ function aplicarSkin(jugador, indice) {
   jugador.coheteImg.src = skin.nave;
   jugador.fuego.src     = skin.fuego;
   jugador.skinActual    = indice;
+  const esp = $(`esp-p${jugador.id}`);                       // nombre del disparo cargado en el HUD
+  if (esp) esp.textContent = skin.especialNombre || '';
 }
 
 /*
@@ -155,16 +137,14 @@ const socket = (typeof io !== 'undefined')
   ? io()                                   // mismo origen: el servidor que sirvió la página
   : { on() {}, emit() {}, volatile: { emit() {} } };
 if (typeof io === 'undefined') {
-  $('status-text').textContent = '⚠ Abre la página desde el servidor (http://IP:3000), no como archivo.';
+  $('status-text').textContent = '⚠ Abre la página desde el servidor (http://IP:3000 o tu URL), no como archivo.';
 }
 
 let miRol          = null;     // 'p1' | 'p2'
 let tintarP2       = false;    // P2 (cliente) elige la misma nave que P1 → se pinta de amarillo
 const COLOR_TINTE  = '#ffd21f';
-let esHost         = false;
 let nombres        = { p1: 'P1', p2: 'P2' };
-let sim            = null;     // ArenaSim (solo en el host)
-let buffer         = null;     // BufferSnapshots (host e invitado)
+let buffer         = null;     // BufferSnapshots (estados que manda el servidor)
 let juegoIniciado  = false;
 let juegoTerminado = false;
 
@@ -229,6 +209,7 @@ function renderSelectorNave() {
   img.src = s.nave;
   img.style.setProperty('--nave-color', s.color);
   $('nave-nombre').textContent = s.nombre;
+  $('nave-especial').textContent = s.especialNombre ? `⚡ ${s.especialNombre}: ${s.especialDesc || ''}` : '';
 
   const st = statsDe(skinElegida);
   const filas = [];
@@ -321,9 +302,8 @@ socket.on('oponente_desconectado', () => {
 INICIO DE PARTIDA
 ==============================================================================
 */
-socket.on('partida_iniciada', ({ rol, host, nombres: n, skins: elegidas }) => {
+socket.on('partida_iniciada', ({ rol, nombres: n, skins: elegidas }) => {
   miRol   = rol;
-  esHost  = host;
   nombres = n;
 
   const sel = elegidas || { p1: 0, p2: 1 };
@@ -337,21 +317,12 @@ socket.on('partida_iniciada', ({ rol, host, nombres: n, skins: elegidas }) => {
   $('hud').hidden     = false;
   ajustarArena();
 
-  $('label-p1').textContent = n.p1 + (rol === 'p1' ? ' (HOST)' : '');
+  $('label-p1').textContent = n.p1;
   $('label-p2').textContent = n.p2;
   $(`hud-${rol}`).classList.add('yo');
 
-  // El host dibuja con ~1 tick de retraso; el invitado con ~2 para absorber jitter de red
-  buffer = new BufferSnapshots({ delayMs: esHost ? 17 : 35 });
-
-  if (esHost) {
-    sim = new ArenaSim({ skins: sel, stats: skins.map(s => s.stats) });
-    const snap = sim.snapshot();
-    buffer.empujar(snap, performance.now());
-    aplicarDiscretos(snap);
-    ultimoPaso = performance.now();
-    acum = 0;
-  }
+  // Se dibuja con ~2 ticks de retraso para absorber el jitter de la red
+  buffer = new BufferSnapshots({ delayMs: 35 });
 
   juegoIniciado = true;
   reproducirMusica();
@@ -359,64 +330,20 @@ socket.on('partida_iniciada', ({ rol, host, nombres: n, skins: elegidas }) => {
 
 /*
 ==============================================================================
-HOST: bucle de simulación (tick fijo de 60 Hz, independiente de la pantalla)
-==============================================================================
-*/
-let acum = 0;
-let ultimoPaso = 0;
-
-function pasoHost(ahora) {
-  acum += Math.min(ahora - ultimoPaso, 100);   // tope: no "recuperar" pausas largas
-  ultimoPaso = ahora;
-
-  let hubo = false;
-  while (acum >= DT_MS && !sim.terminado) {
-    manejarEventos(sim.tick());
-    acum -= DT_MS;
-    hubo = true;
-  }
-  if (!hubo) return;
-
-  const snap = sim.snapshot();
-  buffer.empujar(snap, ahora);
-  aplicarDiscretos(snap);
-  socket.volatile.emit('sync_estado', snap);     // volátil: si se atrasa, se descarta
-
-  if (sim.terminado) {
-    socket.emit('game_over', { ganador: sim.ganador });
-    mostrarGameOver(sim.ganador);
-  }
-}
-
-// Inputs del invitado, ya validados por el servidor
-socket.on('input', ({ tipo, tecla }) => {
-  if (esHost && sim && !juegoTerminado) manejarEventos(sim.input('p2', tipo, tecla));
-});
-
-// El host reproduce cada evento localmente y se lo reenvía al invitado
-function manejarEventos(evs) {
-  for (const ev of evs) {
-    reproducirEvento(ev);
-    socket.emit('game_event', ev);
-  }
-}
-
-/*
-==============================================================================
-INVITADO: recibe el estado del host
+RED: el servidor manda el estado de la partida
 ==============================================================================
 */
 socket.on('sync_estado', snap => {
-  if (esHost || !juegoIniciado || juegoTerminado) return;
+  if (!juegoIniciado || juegoTerminado) return;
   buffer.empujar(snap, performance.now());
   aplicarDiscretos(snap);
 });
-socket.on('game_event', ev => { if (!esHost && juegoIniciado) reproducirEvento(ev); });
-socket.on('game_over',  ({ ganador }) => { if (!esHost && juegoIniciado) mostrarGameOver(ganador); });
+socket.on('game_event', ev => { if (juegoIniciado) reproducirEvento(ev); });
+socket.on('game_over',  ({ ganador }) => { if (juegoIniciado) mostrarGameOver(ganador); });
 
 /*
 ==============================================================================
-EFECTOS PUNTUALES (iguales en host e invitado)
+EFECTOS PUNTUALES
 ==============================================================================
 */
 // Color del jugador para el fluido: el de su nave, o amarillo si es el P2 "clon"
@@ -435,6 +362,14 @@ function reproducirEvento(ev) {
     reproducirSonido();
     j.container.style.filter = 'brightness(4) saturate(0)';
     setTimeout(() => (j.container.style.filter = ''), 200);
+  }
+  if (ev.tipo === 'evento_especial') {
+    const j = jugadorDe(ev.playerId);
+    reproducirEspecial();
+    if (window.FluidFX && FluidFX.activo && j.x !== null) {
+      const c = arenaAPantalla(j.x, j.y);
+      FluidFX.burst(c.x, c.y, colorDe(j), 24 * escalaArena);
+    }
   }
   if (ev.tipo === 'evento_pickup') {
     const j = jugadorDe(ev.playerId);
@@ -513,7 +448,7 @@ function sincronizarProyectiles(lista) {
       const skin = skins[p.skinActual];
       el.src = skin.disparo;
       // lado mayor del sprite en px; la imagen conserva su proporción (object-fit: contain en el CSS)
-      el.style.width = el.style.height = (skin.disparoTam || 80) + 'px';
+      el.style.width = el.style.height = (skin.disparoTam || 80) * (p.escala || 1) + 'px';   // escala < 1: perdigones
       if (tintarP2 && p.ownerRol === 'p2') el.classList.add('tinte-amarillo');
       el.alt = '';
       arenaEl.appendChild(el);
@@ -527,6 +462,88 @@ function sincronizarProyectiles(lista) {
 function limpiarProyectiles() {
   for (const el of proyectilesDOM.values()) el.remove();
   proyectilesDOM.clear();
+  for (const el of rayosDOM.values()) el.remove();         // también los efectos del disparo cargado
+  rayosDOM.clear();
+  for (const el of zonasDOM.values()) el.remove();
+  zonasDOM.clear();
+}
+
+/*
+==============================================================================
+DISPARO CARGADO — láseres y nubes (DOM dentro de la arena)
+==============================================================================
+*/
+const rayosDOM = new Map();   // id → <div class="rayo">
+const zonasDOM = new Map();   // id → <div class="zona-toxica">
+
+const colorEspecial = o => (tintarP2 && o.ownerRol === 'p2') ? COLOR_TINTE : skins[o.skinActual].color;
+
+function crearRayoDOM(r) {
+  const el = document.createElement('div');
+  el.className = 'rayo';
+  const color = colorEspecial(r);
+  el.style.setProperty('--rayo-color', color);
+  const grosor = r.ancho * 0.5;                             // núcleo blanco; el resto es el brillo (box-shadow)
+
+  // ArenaCore.segmentosRayo parte el rayo en tramos que reaparecen del otro lado de la arena
+  for (const sg of ArenaCore.segmentosRayo(r.x, r.y, r.angulo, r.largo)) {
+    const dx = sg.x2 - sg.x1, dy = sg.y2 - sg.y1;
+    const len = Math.hypot(dx, dy);
+    if (len < 1) continue;
+    const seg = document.createElement('div');
+    seg.className = 'rayo-seg';
+    seg.style.width  = len + 'px';
+    seg.style.height = grosor + 'px';
+    seg.style.transform = `translate(${sg.x1}px, ${sg.y1}px) rotate(${Math.atan2(dy, dx) * 180 / Math.PI}deg) translateY(-50%)`;
+    el.appendChild(seg);
+
+    // El rayo arrastra el fluido a lo largo de su recorrido
+    if (window.FluidFX && FluidFX.activo) {
+      const ux = dx / len, uy = dy / len;
+      const pasos = Math.max(1, Math.round(len / 140));
+      for (let i = 0; i < pasos; i++) {
+        const t = len * (i + 0.5) / pasos;
+        const c = arenaAPantalla(sg.x1 + ux * t, sg.y1 + uy * t);
+        FluidFX.splat(c.x, c.y, ux * 18 * escalaArena, uy * 18 * escalaArena, color, { radio: 0.1, intensidad: 0.9 });
+      }
+    }
+  }
+  return el;
+}
+
+function sincronizarRayos(lista) {
+  lista = lista || [];
+  const activos = new Set(lista.map(r => r.id));
+  for (const [id, el] of rayosDOM) {
+    if (!activos.has(id)) { el.remove(); rayosDOM.delete(id); }
+  }
+  for (const r of lista) {
+    let el = rayosDOM.get(r.id);
+    if (!el) { el = crearRayoDOM(r); arenaEl.appendChild(el); rayosDOM.set(r.id, el); }
+    el.style.opacity = Math.min(1, r.vida * 3).toFixed(2);   // se desvanece al final
+  }
+}
+
+function sincronizarZonas(lista) {
+  lista = lista || [];
+  const activos = new Set(lista.map(z => z.id));
+  for (const [id, el] of zonasDOM) {
+    if (!activos.has(id)) { el.remove(); zonasDOM.delete(id); }
+  }
+  for (const z of lista) {
+    let el = zonasDOM.get(z.id);
+    if (!el) {
+      el = document.createElement('div');
+      el.className = 'zona-toxica';
+      el.style.setProperty('--zona-color', colorEspecial(z));
+      el.style.width = el.style.height = (z.radio * 2) + 'px';
+      el.style.left = (z.x - z.radio) + 'px';
+      el.style.top  = (z.y - z.radio) + 'px';
+      arenaEl.appendChild(el);
+      zonasDOM.set(z.id, el);
+    }
+    el.style.opacity = (0.6 * Math.min(1, z.vida * 4)).toFixed(2);   // se disipa al final
+  }
 }
 
 /*
@@ -546,7 +563,7 @@ function sincronizarItem(item, forzarLimpiar = false) {
   if (item && !itemActivoEl && !forzarLimpiar) {
     const el = document.createElement('img');
     el.classList.add('health-item');
-    el.src = 'healt.png';
+    el.src = 'health_item.png';
     el.alt = '';
     el.style.left = (item.x - ITEM_RADIO) + 'px';
     el.style.top  = (item.y - ITEM_RADIO) + 'px';
@@ -570,6 +587,26 @@ function actualizarHUD() {
   jugadores.forEach(j => {
     $(`hearts-p${j.id}`).textContent = '❤️'.repeat(j.hp) + '🖤'.repeat(Math.max(0, j.hpMax - j.hp));
   });
+}
+
+// Barra del disparo cargado (HUD de cada jugador + botón "spec" en móvil, solo el propio)
+const cargaUI = [1, 2].map(id => {
+  const barra = $(`carga-p${id}`);
+  return { barra, relleno: barra.firstElementChild, ultimo: -1 };
+});
+const btnEspecial = $('btn-special');
+
+function actualizarCarga(i, carga) {
+  const ui = cargaUI[i];
+  const c = Math.round((carga || 0) * 100);
+  if (c === ui.ultimo) return;                              // solo toca el DOM si cambió
+  ui.ultimo = c;
+  ui.relleno.style.width = c + '%';
+  ui.barra.classList.toggle('lista', c >= 100);
+  if (miRol === (i === 0 ? 'p1' : 'p2')) {
+    btnEspecial.style.setProperty('--carga', c + '%');
+    btnEspecial.classList.toggle('lista', c >= 100);
+  }
 }
 
 /*
@@ -606,7 +643,7 @@ function estelaFluido(j, e, xPrev, yPrev, dt) {
 
 /*
 ==============================================================================
-RENDER (requestAnimationFrame) — host e invitado usan el mismo camino
+RENDER (requestAnimationFrame)
 ==============================================================================
 */
 const FUEGO_SONIDO_MS = 80;
@@ -638,10 +675,13 @@ function renderizar(est, ahora, dt) {
     }
 
     estelaFluido(j, e, xPrev, yPrev, dt);
+    actualizarCarga(i, e.carga);
   });
 
   if (!juegoTerminado) {
     sincronizarProyectiles(est.proyectiles);
+    sincronizarRayos(est.rayos);
+    sincronizarZonas(est.zonas);
     sincronizarItem(est.item);
   }
 }
@@ -653,7 +693,6 @@ function loop(ahora) {
   ultimoFrame = ahora;
 
   if (juegoIniciado) {
-    if (esHost && !juegoTerminado) pasoHost(ahora);
     const est = buffer.muestrear(ahora);
     if (est) renderizar(est, ahora, dt);
   }
@@ -753,8 +792,7 @@ ENTRADA: TECLADO
 */
 function enviarInput(tipo, tecla) {
   if (!juegoIniciado || juegoTerminado) return;
-  if (esHost) manejarEventos(sim.input('p1', tipo, tecla));   // el host se aplica a sí mismo
-  else        socket.emit('input', { tipo, tecla });          // el invitado se lo manda al host
+  socket.emit('input', { tipo, tecla });          // el servidor aplica el input en la simulación
 }
 
 // WASD y flechas hacen lo mismo. Se recuerda qué teclas físicas están apretadas
@@ -782,6 +820,7 @@ window.addEventListener('keydown', e => {
     return;
   }
   if (key === ' ')     { enviarInput('keydown', 'disparar'); return; }      // mantener = fuego continuo
+  if ((key === 'e' || key === 'shift') && !e.repeat) { enviarInput('keydown', 'especial'); return; }   // disparo cargado
 });
 
 window.addEventListener('keyup', e => {
@@ -916,6 +955,7 @@ JOYSTICK MÓVIL VINTAGE — envía inputs igual que el teclado
     enviarInput('keydown', tecla);
   }, { passive: false });
   tocar(btnFire,  'disparar');
+  tocar($('btn-special'), 'especial');
 
   window.addEventListener('touchstart', function mostrarControles() {
     controls.style.display = 'flex';
