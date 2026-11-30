@@ -69,7 +69,7 @@ SPRITES OPCIONALES — si la imagen existe se usa; si no, se dibuja el efecto de
   Corazones:  corazon.png (lleno) y corazon_vacio.png (opcional; sin él se oscurece el lleno)
   Habilidades (sprite / icono de cada disparo cargado): se declaran en skins.js
 */
-const SPRITES_UI = { corazon: 'corazon.png', corazonVacio: 'corazon_vacio.png' };
+const SPRITES_UI = { corazon: 'health.png', corazonVacio: 'corazon_vacio.png' };
 const spriteOK = new Map();       // src → ¿cargó bien?
 let spritesVersion = 0;           // sube cada vez que un sprite termina de cargar (para redibujar el HUD)
 function precargarSprite(src) {
@@ -679,7 +679,7 @@ function actualizarHUD() {
     const hijos = [];
     for (let k = 0; k < j.hpMax; k++) {
       const lleno = k < j.hp;
-      const img = document.createElement('health.png');
+      const img = document.createElement('img');
       img.alt = '';
       img.className = 'corazon' + (lleno ? '' : (vacioPropio ? ' vacio sprite-propio' : ' vacio'));
       img.src = (lleno || !vacioPropio) ? SPRITES_UI.corazon : SPRITES_UI.corazonVacio;
