@@ -97,5 +97,104 @@ const avanzar = (sim, n) => { const ev = []; for (let i = 0; i < n; i++) ev.push
   avanzar(sim, 400);
   ok(sim.snapshot().zonas.length === 0, 'la nube se disipa a los 6 s');
 }
+// ── Cambio de habilidad (Q) ─────────────────────────────
+{
+  const sim = nuevo(1, 0);                       // p1 = Prototype (2 habilidades), p2 = Atom (1)
+  ok(sim.snapshot().p1.esp === 0, 'Prototype empieza con el láser');
+  avanzar(sim, 270);                             // 4,5 s de 9 s → 50 %
+  ok(Math.abs(sim.snapshot().p1.carga - 0.5) < 0.01, 'carga al 50 % antes de cambiar');
+  const ev = sim.input('p1', 'keydown', 'cambiar_especial');
+  ok(ev.some(e => e.tipo === 'evento_cambio_especial' && e.esp === 1), 'emite evento_cambio_especial');
+  ok(sim.snapshot().p1.esp === 1, 'ahora tiene el proyectil láser');
+  ok(Math.abs(sim.snapshot().p1.carga - 0.5) < 0.01, 'la barra conserva su porcentaje al cambiar');
+  sim.input('p1', 'keydown', 'cambiar_especial');
+  ok(sim.snapshot().p1.esp === 0, 'vuelve al láser (cicla)');
+  sim.input('p2', 'keydown', 'cambiar_especial');
+  ok(sim.snapshot().p2.esp === 0, 'una nave con una sola habilidad no cambia');
+}
+{
+  const sim = nuevo(1, 0);
+  avanzar(sim, 486);                             // láser al 90 % (8,1 s de 9 s)
+  sim.input('p1', 'keydown', 'cambiar_especial');
+  sim.input('p1', 'keydown', 'especial');
+  ok(sim.proyectiles.length === 0, 'cambiar con la barra al 90 % no regala un disparo (sigue al 90 %)');
+  avanzar(sim, 60);                              // +1 s → 100 % del proyectil láser (10 s)
+  sim.jugadores.p2.x = 1200; sim.jugadores.p2.y = 40;
+  sim.input('p1', 'keydown', 'especial');
+  ok(sim.proyectiles.length === 1, 'y dispara cuando la barra del proyectil láser se llena');
+}
+
+// ── Proyectil láser ─────────────────────────────────────
+{
+  const sim = nuevo(1, 0);
+  sim.input('p1', 'keydown', 'cambiar_especial');
+  avanzar(sim, 600);                             // 10 s
+  ok(sim.snapshot().p1.carga === 1, 'proyectil láser: barra llena a los 10 s');
+  sim.jugadores.p2.x = 1200; sim.jugadores.p2.y = 40;     // lejos de la trayectoria
+  const hp0 = sim.jugadores.p2.hp;
+  const ev = sim.input('p1', 'keydown', 'especial');
+  ok(ev.some(e => e.tipo === 'evento_especial' && e.especial === 'proyectil_laser'), 'emite evento_especial proyectil_laser');
+  ok(sim.proyectiles.length === 1 && sim.proyectiles[0].envuelve, 'sale un proyectil que da la vuelta por los bordes');
+  ok(sim.snapshot().proyectiles[0].esp === 1, 'el snapshot dice qué habilidad lo creó (esp)');
+
+  // anclada: 800 ms = 48 ticks
+  sim.input('p1', 'keydown', 'der');
+  const x0 = sim.jugadores.p1.x;
+  avanzar(sim, 47);
+  ok(sim.jugadores.p1.x === x0 && sim.snapshot().p1.anclada, 'no se puede mover mientras está anclada');
+  avanzar(sim, 2);
+  ok(sim.jugadores.p1.x > x0 && !sim.snapshot().p1.anclada, 'a los 800 ms se libera y retoma el movimiento (tecla seguía apretada)');
+  sim.input('p1', 'keyup', 'der');
+
+  // dura mucho más que el láser (350 ms) y da la vuelta
+  const p = sim.proyectiles[0];
+  let vuelta = false, xPrev = p.x;
+  for (let i = 0; i < 200 && sim.proyectiles.includes(p); i++) {
+    sim.tick();
+    if (Math.abs(p.x - xPrev) > 600 || Math.abs(sim.proyectiles[0] ? 0 : 0) > 1) vuelta = true;
+    xPrev = p.x;
+  }
+  ok(vuelta, 'al salirse de la arena reaparece del otro lado');
+  ok(sim.proyectiles.includes(p), 'sigue vivo después de ~4 s (el láser dura 0,35 s)');
+  avanzar(sim, 120);
+  ok(!sim.proyectiles.includes(p) && sim.jugadores.p2.hp === hp0, 'se acaba a los 5 s sin haber tocado a nadie');
+}
+{
+  // pega 2 y desaparece
+  const sim = nuevo(1, 2);                       // rival: Toxic Worm (4 de vida)
+  sim.input('p1', 'keydown', 'cambiar_especial');
+  avanzar(sim, 600);
+  sim.jugadores.p2.x = sim.jugadores.p1.x + 400; sim.jugadores.p2.y = sim.jugadores.p1.y;
+  const hp0 = sim.jugadores.p2.hp;
+  sim.input('p1', 'keydown', 'especial');
+  avanzar(sim, 60);
+  ok(sim.jugadores.p2.hp === hp0 - 2, `pega 2 (hp ${hp0} → ${sim.jugadores.p2.hp})`);
+  ok(sim.proyectiles.length === 0, 'tras pegar desaparece');
+}
+{
+  // el proyectil que da la vuelta pega al rival que está "detrás" (como el láser)
+  const sim = nuevo(1, 2);
+  sim.input('p1', 'keydown', 'cambiar_especial');
+  avanzar(sim, 600);
+  sim.jugadores.p1.x = 900; sim.jugadores.p2.x = 150; sim.jugadores.p2.y = sim.jugadores.p1.y;
+  const hp0 = sim.jugadores.p2.hp;
+  sim.input('p1', 'keydown', 'especial');         // mira a la derecha: tiene que salir por x=1280 y volver desde 0
+  avanzar(sim, 100);
+  ok(sim.jugadores.p2.hp === hp0 - 2, 'da la vuelta por el borde y alcanza al rival de atrás');
+}
+
+// ── Interpolación del cliente con proyectiles que cruzan el borde ──
+{
+  const { BufferSnapshots, DT_MS } = require('./arena-core.js');
+  const base = { p1: {x:0,y:0,angulo:0}, p2: {x:0,y:0,angulo:0}, item: null, rayos: [], zonas: [] };
+  const A = { ...base, n: 1, proyectiles: [{ id: 7, x: 1275, y: 100, angulo: 90 }] };
+  const B = { ...base, n: 2, proyectiles: [{ id: 7, x: 5,    y: 100, angulo: 90 }] };
+  const buf = new BufferSnapshots({ delayMs: 0 });
+  buf.empujar(A, A.n * DT_MS); buf.empujar(B, B.n * DT_MS);
+  const m = buf.muestrear(A.n * DT_MS + DT_MS / 2);
+  const x = m.proyectiles[0].x;
+  ok(x === 5 || x === 1275, `al cruzar el borde no se interpola por toda la pantalla (x = ${x})`);
+}
+
 console.log(fallos ? `\n${fallos} FALLOS` : '\nTodo OK');
 process.exit(fallos ? 1 : 0);

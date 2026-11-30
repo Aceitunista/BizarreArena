@@ -27,9 +27,9 @@
   <div id="hud" hidden>
     <div class="hud-player" id="hud-p1">
       <div class="player-label" id="label-p1">P1</div>
-      <div class="hearts" id="hearts-p1">❤️❤️❤️</div>
+      <div class="hearts" id="hearts-p1"></div>
       <div class="carga-barra" id="carga-p1"><i></i></div>
-      <div class="especial-nombre" id="esp-p1"></div>
+      <div class="especial-nombre" id="esp-p1"><img class="especial-icono" alt="" hidden><span></span></div>
       <div class="controls-hint">WASD / Flechas · Espacio · E</div>
     </div>
     <div class="hud-center">
@@ -37,9 +37,9 @@
     </div>
     <div class="hud-player" id="hud-p2">
       <div class="player-label" id="label-p2">P2</div>
-      <div class="hearts" id="hearts-p2">❤️❤️❤️</div>
+      <div class="hearts" id="hearts-p2"></div>
       <div class="carga-barra" id="carga-p2"><i></i></div>
-      <div class="especial-nombre" id="esp-p2"></div>
+      <div class="especial-nombre" id="esp-p2"><img class="especial-icono" alt="" hidden><span></span></div>
       <div class="controls-hint">WASD / Flechas · Espacio · E</div>
     </div>
   </div>
@@ -100,6 +100,7 @@
       </div>
     </div>
     <div id="action-buttons">
+      <button id="btn-swap" class="mobile-btn skin-btn" aria-label="Cambiar de habilidad" hidden>swap</button>
       <button id="btn-special" class="mobile-btn special-btn" aria-label="Disparo cargado">spec</button>
       <button id="btn-fire" class="mobile-btn fire-btn" aria-label="Disparar">shot</button>
     </div>

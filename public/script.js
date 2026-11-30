@@ -47,7 +47,7 @@ function reproducirMusica() { new Audio('musica.wav').play().catch(() => {}); }
 CONSTANTES (vienen del núcleo compartido: arena-core.js)
 ==============================================================================
 */
-const { CONST, STATS_BASE, BufferSnapshots } = ArenaCore;
+const { CONST, STATS_BASE, BufferSnapshots, resolverStats } = ArenaCore;
 const { ARENA_W, ARENA_H, RADIO, ITEM_RADIO } = CONST;
 
 /*
@@ -56,6 +56,32 @@ SKINS — viven en skins.js (compartido con el servidor, que usa los stats)
 ==============================================================================
 */
 const skins = ArenaSkins;
+
+// Stats ya resueltos de cada skin (con `especiales` siempre como arreglo) y acceso a cada disparo cargado
+const STATS_SKINS = skins.map((_, i) => resolverStats(skins.map(s => s.stats), i));
+const espsDe  = i => STATS_SKINS[i].especiales;
+const espCfg  = (skin, esp) => espsDe(skin)[esp || 0] || null;
+
+/*
+==============================================================================
+SPRITES OPCIONALES — si la imagen existe se usa; si no, se dibuja el efecto de CSS/emoji de siempre
+==============================================================================
+  Corazones:  corazon.png (lleno) y corazon_vacio.png (opcional; sin él se oscurece el lleno)
+  Habilidades (sprite / icono de cada disparo cargado): se declaran en skins.js
+*/
+const SPRITES_UI = { corazon: 'corazon.png', corazonVacio: 'corazon_vacio.png' };
+const spriteOK = new Map();       // src → ¿cargó bien?
+let spritesVersion = 0;           // sube cada vez que un sprite termina de cargar (para redibujar el HUD)
+function precargarSprite(src) {
+  if (!src || spriteOK.has(src)) return;
+  spriteOK.set(src, false);
+  const img = new Image();
+  img.onload = () => { spriteOK.set(src, true); spritesVersion++; };
+  img.src = src;                  // si no existe, se queda en false y se usa el dibujo de CSS
+}
+const spriteListo = src => !!src && spriteOK.get(src) === true;
+Object.values(SPRITES_UI).forEach(precargarSprite);
+skins.forEach((_, i) => espsDe(i).forEach(c => { precargarSprite(c.sprite); precargarSprite(c.icono); }));
 
 /*
 ==============================================================================
@@ -112,6 +138,7 @@ function crearJugador(id, containerId) {
     hp: 0,
     hpMax: 0,
     skinActual: -1,
+    espIdx: 0,
     ultimoSonido: 0,
     _destruida: false,
   };
@@ -123,8 +150,22 @@ function aplicarSkin(jugador, indice) {
   jugador.coheteImg.src = skin.nave;
   jugador.fuego.src     = skin.fuego;
   jugador.skinActual    = indice;
-  const esp = $(`esp-p${jugador.id}`);                       // nombre del disparo cargado en el HUD
-  if (esp) esp.textContent = skin.especialNombre || '';
+  setEspHUD(jugador, 0, false);                              // nombre + icono del disparo cargado en el HUD
+  const hint = document.querySelector(`#hud-p${jugador.id} .controls-hint`);
+  if (hint) hint.textContent = 'WASD / Flechas · Espacio · E' + (espsDe(indice).length > 1 ? ' · Q cambia' : '');
+}
+
+// Nombre e icono del disparo cargado seleccionado, en el HUD del jugador
+function setEspHUD(jugador, idx, animar = true) {
+  jugador.espIdx = idx;
+  const cont = $(`esp-p${jugador.id}`);
+  if (!cont) return;
+  const cfg   = espCfg(jugador.skinActual, idx);
+  const skin  = skins[jugador.skinActual] || skins[0];
+  const icono = cont.querySelector('img');
+  cont.querySelector('span').textContent = cfg ? (cfg.nombre || skin.especialNombre || '') : '';
+  if (cfg && spriteListo(cfg.icono)) { icono.src = cfg.icono; icono.hidden = false; } else icono.hidden = true;
+  if (animar && cont.animate) cont.animate([{ transform: 'scale(1.35)' }, { transform: 'none' }], { duration: 220, easing: 'ease-out' });
 }
 
 /*
@@ -167,7 +208,7 @@ function miNombre() {
 SELECTOR DE NAVE (lobby)
 ------------------------------------------------------------------------------
 */
-const statsDe = i => ({ ...STATS_BASE, ...(skins[i].stats || {}) });
+const statsDe = i => STATS_SKINS[i];
 
 const STATS_UI = [
   { etiqueta: 'Velocidad', valor: s => s.velocidad },
@@ -209,7 +250,19 @@ function renderSelectorNave() {
   img.src = s.nave;
   img.style.setProperty('--nave-color', s.color);
   $('nave-nombre').textContent = s.nombre;
-  $('nave-especial').textContent = s.especialNombre ? `⚡ ${s.especialNombre}: ${s.especialDesc || ''}` : '';
+  const esps = espsDe(skinElegida);
+  const lineas = esps.map(c => {
+    const d = document.createElement('div');
+    d.textContent = `⚡ ${c.nombre || s.especialNombre || 'Especial'}: ${c.desc || s.especialDesc || ''}`;
+    return d;
+  });
+  if (esps.length > 1) {
+    const d = document.createElement('div');
+    d.textContent = 'En combate: Q (o el botón "swap") cambia de habilidad.';
+    d.style.opacity = '0.7';
+    lineas.push(d);
+  }
+  $('nave-especial').replaceChildren(...lineas);
 
   const st = statsDe(skinElegida);
   const filas = [];
@@ -311,6 +364,8 @@ socket.on('partida_iniciada', ({ rol, nombres: n, skins: elegidas }) => {
   aplicarSkin(jugadores[1], sel.p2);
   tintarP2 = sel.p1 === sel.p2;
   jugadores[1].container.classList.toggle('tinte-amarillo', tintarP2);
+  jugadores.forEach(j => j.container.style.setProperty('--ancla-color', colorDe(j)));
+  $('btn-swap').hidden = espsDe(sel[rol]).length < 2;        // el botón de cambio solo si la nave tiene 2+ habilidades
 
   $('mp-menu').hidden = true;
   arenaEl.hidden      = false;
@@ -386,6 +441,7 @@ function aplicarDiscretos(snap) {
     const j = jugadores[i];
 
     if (e.skinActual !== j.skinActual) aplicarSkin(j, e.skinActual);
+    if ((e.esp || 0) !== j.espIdx) setEspHUD(j, e.esp || 0);
     j.hpMax = e.hpMax;
 
     const hpPrevio = j.hp;
@@ -446,9 +502,12 @@ function sincronizarProyectiles(lista) {
       el = document.createElement('img');
       el.className = 'proyectil';
       const skin = skins[p.skinActual];
-      el.src = skin.disparo;
+      const cfg  = p.esp !== undefined ? espCfg(p.skinActual, p.esp) : null;   // disparo cargado (perdigón, proyectil láser)
+      const conSprite = cfg && spriteListo(cfg.sprite);
+      el.src = conSprite ? cfg.sprite : skin.disparo;
       // lado mayor del sprite en px; la imagen conserva su proporción (object-fit: contain en el CSS)
-      el.style.width = el.style.height = (skin.disparoTam || 80) * (p.escala || 1) + 'px';   // escala < 1: perdigones
+      const lado = conSprite && cfg.tam ? cfg.tam : (skin.disparoTam || 80) * (p.escala || 1);   // escala < 1: perdigones
+      el.style.width = el.style.height = lado + 'px';
       if (tintarP2 && p.ownerRol === 'p2') el.classList.add('tinte-amarillo');
       el.alt = '';
       arenaEl.appendChild(el);
@@ -456,6 +515,15 @@ function sincronizarProyectiles(lista) {
     }
     // translate(-50%, -50%) centra el sprite en (x, y) sea cual sea su tamaño
     el.style.transform = `translate3d(${p.x}px, ${p.y}px, 0) translate(-50%, -50%) rotate(${p.angulo}deg)`;
+
+    // El proyectil láser arrastra el fluido a su paso
+    if (p.esp !== undefined && window.FluidFX && FluidFX.activo) {
+      const cfg = espCfg(p.skinActual, p.esp);
+      if (cfg && cfg.tipo === 'proyectil_laser') {
+        const rad = p.angulo * Math.PI / 180, c = arenaAPantalla(p.x, p.y), k = escalaArena;
+        FluidFX.splat(c.x, c.y, Math.sin(rad) * 12 * k, -Math.cos(rad) * 12 * k, colorEspecial(p), { radio: 0.1, intensidad: 0.9 });
+      }
+    }
   }
 }
 
@@ -483,7 +551,9 @@ function crearRayoDOM(r) {
   el.className = 'rayo';
   const color = colorEspecial(r);
   el.style.setProperty('--rayo-color', color);
-  const grosor = r.ancho * 0.5;                             // núcleo blanco; el resto es el brillo (box-shadow)
+  const cfg = espCfg(r.skinActual, r.esp);
+  const conSprite = !!cfg && spriteListo(cfg.sprite);
+  const grosor = conSprite ? r.ancho : r.ancho * 0.5;       // CSS: núcleo blanco (el resto es el brillo); sprite: todo el ancho
 
   // ArenaCore.segmentosRayo parte el rayo en tramos que reaparecen del otro lado de la arena
   for (const sg of ArenaCore.segmentosRayo(r.x, r.y, r.angulo, r.largo)) {
@@ -491,7 +561,8 @@ function crearRayoDOM(r) {
     const len = Math.hypot(dx, dy);
     if (len < 1) continue;
     const seg = document.createElement('div');
-    seg.className = 'rayo-seg';
+    seg.className = 'rayo-seg' + (conSprite ? ' con-sprite' : '');
+    if (conSprite) seg.style.backgroundImage = `url("${cfg.sprite}")`;
     seg.style.width  = len + 'px';
     seg.style.height = grosor + 'px';
     seg.style.transform = `translate(${sg.x1}px, ${sg.y1}px) rotate(${Math.atan2(dy, dx) * 180 / Math.PI}deg) translateY(-50%)`;
@@ -535,6 +606,11 @@ function sincronizarZonas(lista) {
     if (!el) {
       el = document.createElement('div');
       el.className = 'zona-toxica';
+      const cfg = espCfg(z.skinActual, z.esp);
+      if (cfg && spriteListo(cfg.sprite)) {
+        el.classList.add('con-sprite');
+        el.style.backgroundImage = `url("${cfg.sprite}")`;
+      }
       el.style.setProperty('--zona-color', colorEspecial(z));
       el.style.width = el.style.height = (z.radio * 2) + 'px';
       el.style.left = (z.x - z.radio) + 'px';
@@ -542,7 +618,8 @@ function sincronizarZonas(lista) {
       arenaEl.appendChild(el);
       zonasDOM.set(z.id, el);
     }
-    el.style.opacity = (0.6 * Math.min(1, z.vida * 4)).toFixed(2);   // se disipa al final
+    const base = el.classList.contains('con-sprite') ? 0.9 : 0.6;
+    el.style.opacity = (base * Math.min(1, z.vida * 4)).toFixed(2);   // se disipa al final
   }
 }
 
@@ -585,7 +662,31 @@ HUD
 */
 function actualizarHUD() {
   jugadores.forEach(j => {
-    $(`hearts-p${j.id}`).textContent = '❤️'.repeat(j.hp) + '🖤'.repeat(Math.max(0, j.hpMax - j.hp));
+    const clave = `${j.hp}/${j.hpMax}/${spritesVersion}`;
+    if (j._hpClave === clave) return;                         // solo redibuja si cambió algo
+    const antes = j._hpMostrado;                              // vida que se veía antes (para animar los corazones perdidos)
+    j._hpClave = clave;
+    j._hpMostrado = j.hp;
+
+    const el = $(`hearts-p${j.id}`);
+    if (!spriteListo(SPRITES_UI.corazon)) {                   // sin sprite: emojis
+      el.classList.remove('con-sprite');
+      el.textContent = '❤️'.repeat(j.hp) + '🖤'.repeat(Math.max(0, j.hpMax - j.hp));
+      return;
+    }
+    el.classList.add('con-sprite');
+    const vacioPropio = spriteListo(SPRITES_UI.corazonVacio);
+    const hijos = [];
+    for (let k = 0; k < j.hpMax; k++) {
+      const lleno = k < j.hp;
+      const img = document.createElement('health.png');
+      img.alt = '';
+      img.className = 'corazon' + (lleno ? '' : (vacioPropio ? ' vacio sprite-propio' : ' vacio'));
+      img.src = (lleno || !vacioPropio) ? SPRITES_UI.corazon : SPRITES_UI.corazonVacio;
+      if (!lleno && antes !== undefined && k < antes) img.classList.add('perdido');
+      hijos.push(img);
+    }
+    el.replaceChildren(...hijos);
   });
 }
 
@@ -658,6 +759,12 @@ function renderizar(est, ahora, dt) {
 
     j.container.style.transform =
       `translate3d(${(e.x - RADIO).toFixed(1)}px, ${(e.y - RADIO).toFixed(1)}px, 0) rotate(${e.angulo.toFixed(1)}deg)`;
+
+    // Aro pulsante mientras está anclada (no puede moverse)
+    if (!!e.anclada !== !!j._anclada) {
+      j._anclada = !!e.anclada;
+      j.container.classList.toggle('anclada', j._anclada);
+    }
 
     // Parpadeo de invulnerabilidad
     j.container.style.opacity = e.invulnerable && Math.sin(ahora / 70) > 0 ? '0.25' : '1';
@@ -777,6 +884,7 @@ function crearExplosion(x, y) {
 function mostrarNavDestruida(jugador) {
   if (jugador._destruida) return;
   jugador._destruida = true;
+  jugador.container.classList.remove('anclada');
 
   jugador.fuego.style.opacity = '0';
   jugador.coheteImg.src = skins[Math.max(jugador.skinActual, 0)].destruida;
@@ -821,6 +929,7 @@ window.addEventListener('keydown', e => {
   }
   if (key === ' ')     { enviarInput('keydown', 'disparar'); return; }      // mantener = fuego continuo
   if ((key === 'e' || key === 'shift') && !e.repeat) { enviarInput('keydown', 'especial'); return; }   // disparo cargado
+  if (key === 'q' && !e.repeat) { enviarInput('keydown', 'cambiar_especial'); return; }                // cambiar de habilidad
 });
 
 window.addEventListener('keyup', e => {
@@ -956,6 +1065,7 @@ JOYSTICK MÓVIL VINTAGE — envía inputs igual que el teclado
   }, { passive: false });
   tocar(btnFire,  'disparar');
   tocar($('btn-special'), 'especial');
+  tocar($('btn-swap'), 'cambiar_especial');
 
   window.addEventListener('touchstart', function mostrarControles() {
     controls.style.display = 'flex';

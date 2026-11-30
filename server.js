@@ -48,7 +48,7 @@ app.get('/health', (_req, res) => res.send('Arena 1v1 OK'));
 const TIPOS  = new Set(['keydown', 'keyup']);
 // Teclas lógicas que acepta la simulación (ver ArenaSim.input en arena-core.js).
 // Si agregás una acción nueva en el núcleo, agregala también acá o el servidor la descarta.
-const TECLAS = new Set(['izq', 'der', 'arriba', 'abajo', 'disparar', 'especial']);
+const TECLAS = new Set(['izq', 'der', 'arriba', 'abajo', 'disparar', 'especial', 'cambiar_especial']);
 const teclasAvisadas = new Set();   // para avisar UNA vez por cada tecla rechazada (ayuda a depurar)
 
 // ── Estado ────────────────────────────────────────────────────────────────────

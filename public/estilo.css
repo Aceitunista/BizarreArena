@@ -725,3 +725,64 @@ div::-webkit-scrollbar-track {
     background-image: url("barr.png");
     background-size: 8px;
 }
+
+/* ============================================================
+   SPRITES (corazones, iconos, láser, nube) y CAMBIO DE HABILIDAD
+   Todo es opcional: si una imagen no existe, el JS usa el dibujo de CSS de arriba.
+   ============================================================ */
+
+/* Corazones del HUD con sprite */
+.hearts.con-sprite { font-size: 0; letter-spacing: 0; line-height: 0; display: flex; justify-content: center; gap: 3px; }
+.corazon { height: 22px; width: auto; display: block; }
+.corazon.vacio { filter: grayscale(1) brightness(0.35); }
+.corazon.vacio.sprite-propio { filter: none; }        /* si hay sprite de corazón vacío, se respeta tal cual */
+.corazon.perdido { animation: corazonPerdido 0.45s ease-out; }
+@keyframes corazonPerdido {
+  0%   { transform: scale(1.5) rotate(-12deg); filter: brightness(3) saturate(0); }
+  100% { transform: none; }
+}
+
+/* Nombre del especial + icono en el HUD */
+.especial-nombre { display: flex; align-items: center; justify-content: center; gap: 5px; }
+.especial-icono { height: 16px; width: auto; }
+.especial-icono[hidden] { display: none; }
+
+/* Botón móvil de cambio de habilidad */
+#btn-swap[hidden] { display: none; }
+
+/* Láser con sprite: franja que se repite a lo largo del rayo */
+.rayo-seg.con-sprite {
+  background-color: transparent;
+  background-repeat: repeat-x;
+  background-size: auto 100%;
+  box-shadow: none;
+  border-radius: 0;
+  filter: drop-shadow(0 0 8px var(--rayo-color));
+}
+
+/* Nube tóxica con sprite: imagen que cubre el círculo y gira despacio */
+.zona-toxica.con-sprite {
+  border: none;
+  background-color: transparent;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 100% 100%;
+  animation: zonaGira 14s linear infinite;
+}
+@keyframes zonaGira {
+  0%   { transform: rotate(0deg)   scale(0.96); }
+  50%  { transform: rotate(180deg) scale(1.04); }
+  100% { transform: rotate(360deg) scale(0.96); }
+}
+
+/* Nave anclada (no puede moverse tras ciertos especiales): aro pulsante */
+.nave-container.anclada::after {
+  content: "";
+  position: absolute;
+  left: -8px; top: -8px; right: -8px; bottom: -8px;
+  border-radius: 50%;
+  border: 2px dashed var(--ancla-color, #fff);
+  animation: anclaPulso 0.5s ease-in-out infinite;
+  pointer-events: none;
+}
+@keyframes anclaPulso { 0%, 100% { opacity: 0.35; transform: scale(0.95); } 50% { opacity: 1; transform: scale(1.1); } }
