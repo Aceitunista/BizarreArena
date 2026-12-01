@@ -47,7 +47,7 @@ function reproducirMusica() { new Audio('musica.wav').play().catch(() => {}); }
 CONSTANTES (vienen del núcleo compartido: arena-core.js)
 ==============================================================================
 */
-const { CONST, STATS_BASE, BufferSnapshots, resolverStats } = ArenaCore;
+const { CONST, STATS_BASE, DT_MS, aTicks, BufferSnapshots, Prediccion, BITS_TECLA, BITS_ACCION, resolverStats } = ArenaCore;
 const { ARENA_W, ARENA_H, RADIO, ITEM_RADIO } = CONST;
 
 /*
@@ -186,6 +186,8 @@ let tintarP2       = false;    // P2 (cliente) elige la misma nave que P1 → se
 const COLOR_TINTE  = '#ffd21f';
 let nombres        = { p1: 'P1', p2: 'P2' };
 let buffer         = null;     // BufferSnapshots (estados que manda el servidor)
+let pred           = null;     // Prediccion (nave propia, simulada localmente)
+let ultimoSnap     = null;     // último snapshot recibido (para predecir el anclaje de los especiales)
 let juegoIniciado  = false;
 let juegoTerminado = false;
 
@@ -378,6 +380,8 @@ socket.on('partida_iniciada', ({ rol, nombres: n, skins: elegidas }) => {
 
   // Se dibuja con ~2 ticks de retraso para absorber el jitter de la red
   buffer = new BufferSnapshots({ delayMs: 35 });
+  pred   = new Prediccion(rol, STATS_SKINS[sel[rol]]);
+  ultimoFrame = performance.now(); acumTick = 0;
 
   juegoIniciado = true;
   reproducirMusica();
@@ -391,6 +395,8 @@ RED: el servidor manda el estado de la partida
 socket.on('sync_estado', snap => {
   if (!juegoIniciado || juegoTerminado) return;
   buffer.empujar(snap, performance.now());
+  pred.reconciliar(snap);
+  ultimoSnap = snap;
   aplicarDiscretos(snap);
 });
 socket.on('game_event', ev => { if (juegoIniciado) reproducirEvento(ev); });
@@ -752,7 +758,9 @@ const FUEGO_SONIDO_MS = 80;
 function renderizar(est, ahora, dt) {
   jugadores.forEach((j, i) => {
     if (j._destruida) return;
-    const e = i === 0 ? est.p1 : est.p2;
+    let e = i === 0 ? est.p1 : est.p2;
+    // Nave propia: se dibuja la predicha (responde al instante); la del rival sigue interpolada
+    if (pred && pred.listo && (i === 0 ? 'p1' : 'p2') === miRol) e = { ...e, ...pred.estadoDibujo(acumTick / DT_MS) };
 
     const xPrev = j.x, yPrev = j.y;
     j.x = e.x; j.y = e.y; j.angulo = e.angulo;
@@ -799,6 +807,12 @@ function loop(ahora) {
   const dt = Math.min((ahora - ultimoFrame) / 1000, 0.1);
   ultimoFrame = ahora;
 
+  if (juegoIniciado && !juegoTerminado) {
+    // Reloj fijo de 60 ticks: un frame de input por tick (el servidor consume uno por tick)
+    acumTick += dt * 1000;
+    for (let n = 0; acumTick >= DT_MS && n < 6; n++) { generarFrame(); acumTick -= DT_MS; }
+    if (acumTick >= DT_MS) acumTick = 0;           // se atrasó mucho (pestaña congelada): no recuperar de golpe
+  }
   if (juegoIniciado) {
     const est = buffer.muestrear(ahora);
     if (est) renderizar(est, ahora, dt);
@@ -898,9 +912,30 @@ function mostrarNavDestruida(jugador) {
 ENTRADA: TECLADO
 ==============================================================================
 */
+// Las teclas ya no se mandan una por una: se guardan acá y cada tick (60/s) se manda UN frame
+// con todo lo que estaba apretado (ver generarFrame). Teclado y joystick siguen llamando a enviarInput.
+const teclasLocal = { izq: false, der: false, arriba: false, abajo: false };
+let accionesPend  = 0;                       // acciones puntuales (disparar, especial...) desde el último frame
 function enviarInput(tipo, tecla) {
   if (!juegoIniciado || juegoTerminado) return;
-  socket.emit('input', { tipo, tecla });          // el servidor aplica el input en la simulación
+  if (tecla in teclasLocal) { teclasLocal[tecla] = tipo === 'keydown'; return; }
+  if (tipo === 'keydown' && BITS_ACCION[tecla]) accionesPend |= BITS_ACCION[tecla];
+}
+
+let acumTick = 0;
+function generarFrame() {
+  let mask = 0;
+  for (const t in BITS_TECLA) if (teclasLocal[t]) mask |= BITS_TECLA[t];
+  const acc = accionesPend; accionesPend = 0;
+
+  // Especiales que dejan la nave quieta (inmovil): se predice el anclaje solo si la barra ya estaba llena
+  let ancla = 0;
+  if (acc & BITS_ACCION.especial && ultimoSnap) {
+    const mio = ultimoSnap[miRol], cfg = espCfg(mio.skinActual, mio.esp);
+    if (cfg && cfg.inmovil && mio.carga >= 1) { ancla = aTicks(cfg.inmovil); mio.carga = 0; }
+  }
+  const f = pred.nuevoFrame(mask, acc, ancla);
+  socket.emit('f', f.seq, f.mask, f.acc);
 }
 
 // WASD y flechas hacen lo mismo. Se recuerda qué teclas físicas están apretadas

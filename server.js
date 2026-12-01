@@ -24,14 +24,15 @@ const path       = require('path');
 const { Server } = require('socket.io');
 
 // Núcleo compartido con el navegador (mismos archivos que carga la página)
-const { ArenaSim, DT_MS } = require('./public/arena-core.js');
+const { ArenaSim, DT_MS, aplicarFrameSim } = require('./public/arena-core.js');
 const SKINS               = require('./public/skins.js');
 const STATS               = SKINS.map(s => s.stats);
 
 // ── Ajustes ───────────────────────────────────────────────────────────────────
 const PORT              = process.env.PORT || 3000;
 const MAX_SALAS         = 200;     // tope de salas simultáneas (protege la memoria/CPU)
-const MAX_INPUTS_X_SEG  = 120;     // por jugador; un humano no llega ni a 20
+const MAX_INPUTS_X_SEG  = 180;     // por jugador: el cliente manda 1 frame por tick (60/s); el resto es margen para ráfagas
+const COLA_MAX          = 3;       // frames de colchón por jugador; si se acumulan más (red con jitter) se saltan los viejos
 const ENVIAR_CADA       = 1;       // ticks entre snapshots (1 = 60/s; 2 = 30/s usa la mitad de ancho de banda)
 const INTERVALO_MS      = 8;       // cada cuánto se revisa si toca avanzar la simulación
 
@@ -43,13 +44,6 @@ const io = new Server(server, { pingInterval: 5000, pingTimeout: 10000, maxHttpB
 
 app.use(express.static(path.join(__dirname, 'public')));
 app.get('/health', (_req, res) => res.send('Arena 1v1 OK'));
-
-// ── Validación de inputs ──────────────────────────────────────────────────────
-const TIPOS  = new Set(['keydown', 'keyup']);
-// Teclas lógicas que acepta la simulación (ver ArenaSim.input en arena-core.js).
-// Si agregás una acción nueva en el núcleo, agregala también acá o el servidor la descarta.
-const TECLAS = new Set(['izq', 'der', 'arriba', 'abajo', 'disparar', 'especial', 'cambiar_especial']);
-const teclasAvisadas = new Set();   // para avisar UNA vez por cada tecla rechazada (ayuda a depurar)
 
 // ── Estado ────────────────────────────────────────────────────────────────────
 // sala = { id, p1: Socket, nombreP1, skinP1, p2: Socket|null, nombreP2, skinP2, sim, timer }
@@ -109,7 +103,19 @@ function detenerPartida(sala) {
   if (sala.timer) { clearInterval(sala.timer); sala.timer = null; }
 }
 
+// Saca el próximo frame de input del jugador (uno por tick). Si se acumularon más de COLA_MAX
+// se saltan los más viejos, conservando sus acciones puntuales (disparar, especial...).
+function siguienteFrame(sala, rol) {
+  const cola = sala.colas[rol];
+  while (cola.length > COLA_MAX) { cola[1].acc |= cola[0].acc; cola.shift(); }
+  const f = cola.shift();
+  if (f) sala.ack[rol] = f.seq;
+  return f;
+}
+
 function iniciarPartida(sala) {
+  sala.colas = { p1: [], p2: [] };    // frames de input pendientes de cada jugador
+  sala.ack   = { p1: 0,  p2: 0 };     // último frame aplicado de cada jugador (viaja en cada snapshot)
   sala.sim = new ArenaSim({
     skins: { p1: sala.skinP1, p2: sala.skinP2 },
     stats: STATS,
@@ -128,6 +134,10 @@ function iniciarPartida(sala) {
     const eventos = [];
     let ticks = 0;
     while (acum >= DT_MS && !sim.terminado) {
+      for (const rol of ['p1', 'p2']) {
+        const f = siguienteFrame(sala, rol);
+        if (f) eventos.push(...aplicarFrameSim(sim, rol, f));   // sin frame nuevo (red lenta): la nave sigue como estaba
+      }
       eventos.push(...sim.tick());
       acum -= DT_MS;
       ticks++;
@@ -140,6 +150,7 @@ function iniciarPartida(sala) {
     if (ticksSinEnviar >= ENVIAR_CADA || sim.terminado) {
       ticksSinEnviar = 0;
       const snap = sim.snapshot();
+      snap.ack = { p1: sala.ack.p1, p2: sala.ack.p2 };   // para que cada cliente reconcilie su predicción
       // Volátil: si la red del jugador se atrasa, se descarta en vez de acumularse
       sala.p1.volatile.emit('sync_estado', snap);
       sala.p2.volatile.emit('sync_estado', snap);
@@ -224,20 +235,19 @@ io.on('connection', socket => {
     console.log(`[PARTIDA] ${sala.id}  ${nombres.p1} vs ${nombres.p2}`);
   });
 
-  // ── Inputs de los jugadores → simulación ────────────────────────────────────
-  socket.on('input', data => {
+  // ── Frames de input: el cliente manda uno por tick → cola del jugador ──────
+  //    seq = número de frame · mask = teclas de movimiento · acc = acciones de ese tick
+  socket.on('f', (seq, mask, acc) => {
     const ctx = contexto(socket);
-    if (!ctx || !ctx.sala.sim || !data) return;
-    if (!TIPOS.has(data.tipo) || !TECLAS.has(data.tecla)) {
-      const k = String(data.tipo) + ':' + String(data.tecla).slice(0, 20);
-      if (!teclasAvisadas.has(k) && teclasAvisadas.size < 50) {
-        teclasAvisadas.add(k);
-        console.warn(`[input descartado] ${k} (no está en TIPOS/TECLAS de server.js)`);
-      }
-      return;
-    }
+    if (!ctx || !ctx.sala.sim) return;
+    if (!Number.isInteger(seq) || !Number.isInteger(mask) || !Number.isInteger(acc)) return;
     if (!permitirInput(socket)) return;
-    emitirEventos(ctx.sala, ctx.sala.sim.input(ctx.rol, data.tipo, data.tecla));
+    const { sala, rol } = ctx;
+    const cola   = sala.colas[rol];
+    const ultimo = cola.length ? cola[cola.length - 1].seq : sala.ack[rol];
+    if (seq <= ultimo) return;                                  // duplicado o desordenado
+    cola.push({ seq, mask: mask & 15, acc: acc & 7 });
+    if (cola.length > 60) cola.splice(0, cola.length - 60);     // tope absoluto
   });
 
   // ── Desconexión ────────────────────────────────────────────────────────────
