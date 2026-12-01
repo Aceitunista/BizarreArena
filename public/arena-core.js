@@ -100,152 +100,6 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     return false;
   }
 
-  // ── Movimiento de UNA nave durante UN tick ────────────────────────────────
-  // Lo usan el servidor (ArenaSim.tick) y el cliente (predicción): mismo código = mismo resultado.
-  function factorLentitud(rol, j, zonas) {
-    let lento = 1;
-    for (const z of zonas) {
-      if (z.ownerRol !== rol && Math.hypot(j.x - z.x, j.y - z.y) < z.radio) lento = Math.min(lento, z.lentitud);
-    }
-    return lento;
-  }
-
-  function pasoMovimiento(j, tick, lento) {
-    const { ARENA_W, ARENA_H } = CONST;
-    const k = j.teclas;
-    // Anclada (tras ciertos especiales): ignora el movimiento, pero las teclas siguen registradas.
-    const anclada = tick < j.ancladaHasta;
-    const dx = anclada ? 0 : (k.der ? 1 : 0) - (k.izq ? 1 : 0);
-    const dy = anclada ? 0 : (k.abajo ? 1 : 0) - (k.arriba ? 1 : 0);
-    j.moviendo = dx !== 0 || dy !== 0;
-
-    if (j.moviendo) {
-      const n = Math.hypot(dx, dy);                       // 1 o √2
-      j.vx = (dx / n) * j.stats.velocidad * lento;
-      j.vy = (dy / n) * j.stats.velocidad * lento;
-      // 0° = arriba, 90° = derecha, 180° = abajo, 270° = izquierda
-      j.anguloObjetivo = ((Math.atan2(dx, -dy) * 180 / Math.PI) + 360) % 360;
-    } else {
-      j.vx = 0;
-      j.vy = 0;
-    }
-
-    const d = difAngulo(j.angulo, j.anguloObjetivo);
-    j.angulo += Math.abs(d) <= CONST.VEL_ROTACION ? d : Math.sign(d) * CONST.VEL_ROTACION;
-
-    j.x += j.vx;
-    j.y += j.vy;
-    if (j.x < 0)       j.x = ARENA_W;
-    if (j.x > ARENA_W) j.x = 0;
-    if (j.y < 0)       j.y = ARENA_H;
-    if (j.y > ARENA_H) j.y = 0;
-  }
-
-  // ── Frames de input ───────────────────────────────────────────────────────
-  // El cliente manda UN frame por tick: { seq, mask, acc }.
-  //   mask = teclas de movimiento que están apretadas (bits de BITS_TECLA)
-  //   acc  = acciones puntuales de ese tick (bits de BITS_ACCION)
-  // El servidor consume un frame por tick y responde en cada snapshot con `ack` = último seq aplicado.
-  // Si agregás una acción nueva (como 'cambiar_especial'), agregala en BITS_ACCION.
-  const BITS_TECLA  = Object.freeze({ izq: 1, der: 2, arriba: 4, abajo: 8 });
-  const BITS_ACCION = Object.freeze({ disparar: 1, especial: 2, cambiar_especial: 4 });
-
-  /** Aplica un frame de input a la simulación (lo llama el servidor justo antes de sim.tick()). */
-  function aplicarFrameSim(sim, rol, f) {
-    const eventos = [];
-    const j = sim.jugadores[rol];
-    for (const tecla in BITS_TECLA) {
-      const on = !!(f.mask & BITS_TECLA[tecla]);
-      if (on !== j.teclas[tecla]) eventos.push(...sim.input(rol, on ? 'keydown' : 'keyup', tecla));
-    }
-    for (const accion in BITS_ACCION) {
-      if (f.acc & BITS_ACCION[accion]) eventos.push(...sim.input(rol, 'keydown', accion));
-    }
-    return eventos;
-  }
-
-  /*
-  ============================================================================
-  PREDICCIÓN DEL CLIENTE (solo la nave propia)
-  ============================================================================
-  La nave propia se simula acá, al instante, con los mismos pasos que el servidor.
-  Cada snapshot trae `ack` (último frame que el servidor ya aplicó): se vuelve al
-  estado del servidor y se RE-APLICAN los frames pendientes. Si la predicción fue
-  correcta, no se nota nada; si no (nube, especial rechazado...), se corrige suave.
-  */
-  class Prediccion {
-    constructor(rol, stats) {
-      this.rol = rol;
-      this.seq = 0;
-      this.pendientes = [];          // frames mandados que el servidor todavía no confirmó
-      this.zonas = [];               // nubes del último snapshot (para el factor de lentitud)
-      this.listo = false;            // true después del primer snapshot
-      this.errX = 0; this.errY = 0;  // corrección visual que se apaga sola
-      this.px = 0; this.py = 0; this.pa = 0;   // posición del tick anterior (para interpolar el dibujo)
-      this.j = {
-        x: 0, y: 0, angulo: 0, anguloObjetivo: 0, vx: 0, vy: 0, moviendo: false,
-        teclas: { izq: false, der: false, arriba: false, abajo: false },
-        stats, ancladaHasta: 0,
-      };
-    }
-
-    _aplicar(f) {
-      const j = this.j, t = j.teclas;
-      this.px = j.x; this.py = j.y; this.pa = j.angulo;
-      t.izq = !!(f.mask & 1); t.der = !!(f.mask & 2); t.arriba = !!(f.mask & 4); t.abajo = !!(f.mask & 8);
-      // `ancla` = ticks de inmovilidad que ESTE cliente predijo para este frame (ver script.js)
-      if (f.ancla) j.ancladaHasta = f.seq - 1 + f.ancla;
-      pasoMovimiento(j, f.seq, factorLentitud(this.rol, j, this.zonas));
-    }
-
-    /** Crea el siguiente frame, lo aplica ya a la nave local y lo devuelve (hay que mandarlo al servidor). */
-    nuevoFrame(mask, acc, ancla = 0) {
-      const f = { seq: ++this.seq, mask, acc, ancla };
-      this.pendientes.push(f);
-      if (this.pendientes.length > 180) this.pendientes.shift();   // ~3 s sin respuesta: no crecer sin límite
-      this.errX *= 0.9; this.errY *= 0.9;
-      if (this.listo) this._aplicar(f);
-      return f;
-    }
-
-    /** Llamar con cada snapshot del servidor. */
-    reconciliar(snap) {
-      const s = snap[this.rol], ack = snap.ack ? snap.ack[this.rol] : 0;
-      while (this.pendientes.length && this.pendientes[0].seq <= ack) this.pendientes.shift();
-
-      const j = this.j;
-      const ox = j.x, oy = j.y, habia = this.listo;
-      j.x = s.x; j.y = s.y; j.angulo = s.angulo; j.anguloObjetivo = s.ao;
-      j.ancladaHasta = ack + (s.ancla || 0);
-      this.zonas = snap.zonas || [];
-      this.listo = true;
-      this.px = j.x; this.py = j.y; this.pa = j.angulo;
-      for (const f of this.pendientes) this._aplicar(f);
-
-      if (habia) {
-        const ex = ox - j.x, ey = oy - j.y;
-        if (Math.abs(ex) > 100 || Math.abs(ey) > 100) { this.errX = this.errY = 0; }   // salto grande (borde, teletransporte): sin suavizar
-        else { this.errX += ex; this.errY += ey; }                                     // la imagen no pega un salto: se corrige en unos ticks
-      }
-    }
-
-    get anclada() { return this.seq + 1 < this.j.ancladaHasta; }
-
-    /** Posición para dibujar; alfa (0…1) = fracción del tick actual transcurrida. */
-    estadoDibujo(alfa) {
-      const j = this.j;
-      const salto = Math.abs(j.x - this.px) > CONST.ARENA_W / 2 || Math.abs(j.y - this.py) > CONST.ARENA_H / 2;
-      const a = salto ? 1 : alfa;
-      return {
-        x: this.px + (j.x - this.px) * a + this.errX,
-        y: this.py + (j.y - this.py) * a + this.errY,
-        angulo: this.pa + (j.angulo - this.pa) * a,
-        acelera: j.moviendo,
-        anclada: this.anclada,
-      };
-    }
-  }
-
   function crearJugador(x, y, angulo, skinActual, stats) {
     return {
       x, y, angulo, vx: 0, vy: 0,
@@ -524,12 +378,50 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       // 1. FÍSICA ───────────────────────────────────────────────────────────
       for (const rol of ['p1', 'p2']) {
         const j = this.jugadores[rol];
+        const k = j.teclas;
 
         // Barra del disparo cargado
         if (j.cargaMax && j.carga < j.cargaMax) j.carga++;
 
-        // Movimiento (nubes enemigas, anclaje, giro, wraparound): mismo código que usa la predicción del cliente
-        pasoMovimiento(j, this.ticks, factorLentitud(rol, j, this.zonas));
+        // Dentro de una nube enemiga la nave va más lenta
+        let lento = 1;
+        for (const z of this.zonas) {
+          if (z.ownerRol !== rol && Math.hypot(j.x - z.x, j.y - z.y) < z.radio) lento = Math.min(lento, z.lentitud);
+        }
+
+        // Dirección de 8 vías: teclas opuestas se cancelan, y la diagonal se
+        // normaliza para no ir más rápido que en línea recta.
+        // Anclada (tras ciertos especiales): ignora el movimiento, pero las teclas siguen
+        // registradas, así que al terminar retoma el rumbo si siguen apretadas.
+        const anclada = this.ticks < j.ancladaHasta;
+        const dx = anclada ? 0 : (k.der ? 1 : 0) - (k.izq ? 1 : 0);
+        const dy = anclada ? 0 : (k.abajo ? 1 : 0) - (k.arriba ? 1 : 0);
+        j.moviendo = dx !== 0 || dy !== 0;
+
+        if (j.moviendo) {
+          const n = Math.hypot(dx, dy);                       // 1 o √2
+          j.vx = (dx / n) * j.stats.velocidad * lento;
+          j.vy = (dy / n) * j.stats.velocidad * lento;
+          // 0° = arriba, 90° = derecha, 180° = abajo, 270° = izquierda
+          j.anguloObjetivo = ((Math.atan2(dx, -dy) * 180 / Math.PI) + 360) % 360;
+        } else {
+          j.vx = 0;
+          j.vy = 0;
+        }
+
+        // La nave gira rápido (por el camino corto) hacia su dirección. El ángulo
+        // visible NO se normaliza, así la interpolación de snapshots nunca da saltos.
+        const d = difAngulo(j.angulo, j.anguloObjetivo);
+        j.angulo += Math.abs(d) <= CONST.VEL_ROTACION ? d : Math.sign(d) * CONST.VEL_ROTACION;
+
+        j.x += j.vx;
+        j.y += j.vy;
+
+        // Wraparound
+        if (j.x < 0)       j.x = ARENA_W;
+        if (j.x > ARENA_W) j.x = 0;
+        if (j.y < 0)       j.y = ARENA_H;
+        if (j.y > ARENA_H) j.y = 0;
 
         if (j.invulnerable && this.ticks >= j.invulnerableHasta) j.invulnerable = false;
       }
@@ -623,8 +515,6 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         carga: j.cargaMax ? Math.floor(100 * j.carga / j.cargaMax) / 100 : 0,   // 0…1 (1 = lista)
         esp: j.espIdx,                                                          // disparo cargado seleccionado
         anclada: this.ticks < j.ancladaHasta,
-        ao: r(j.anguloObjetivo),                                                // hacia dónde mira (lo usa la predicción)
-        ancla: Math.max(0, j.ancladaHasta - this.ticks),                        // ticks de inmovilidad que le quedan
       });
       return {
         n: this.ticks,
@@ -641,7 +531,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         })),
         zonas: this.zonas.map(z => ({
           id: z.id, x: r(z.x), y: r(z.y), radio: z.radio,
-          ownerRol: z.ownerRol, skinActual: z.skinActual, esp: z.esp, lentitud: z.lentitud,
+          ownerRol: z.ownerRol, skinActual: z.skinActual, esp: z.esp,
           vida: Math.round(100 * (z.expira - this.ticks) / z.duracion) / 100,
         })),
         item: this.item ? { id: this.item.id, x: r(this.item.x), y: r(this.item.y) } : null,
@@ -734,8 +624,5 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     }
   }
 
-  return {
-    CONST, STATS_BASE, DT_MS, aTicks, ArenaSim, BufferSnapshots, segmentosRayo, resolverStats,
-    pasoMovimiento, factorLentitud, BITS_TECLA, BITS_ACCION, aplicarFrameSim, Prediccion,
-  };
+  return { CONST, STATS_BASE, DT_MS, ArenaSim, BufferSnapshots, segmentosRayo, resolverStats };
 }));
