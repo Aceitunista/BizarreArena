@@ -923,6 +923,11 @@ function enviarInput(tipo, tecla) {
 }
 
 let acumTick = 0;
+// Diagnóstico de la predicción: abrí la página con ?debug y mirá la consola (F12), una línea por segundo
+if (location.search.includes('debug')) {
+  setInterval(() => { if (pred) console.log('[pred]', JSON.stringify(pred.diagTomar())); }, 1000);
+}
+
 function generarFrame() {
   let mask = 0;
   for (const t in BITS_TECLA) if (teclasLocal[t]) mask |= BITS_TECLA[t];

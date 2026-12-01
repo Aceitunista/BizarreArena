@@ -150,10 +150,12 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
   const BITS_TECLA  = Object.freeze({ izq: 1, der: 2, arriba: 4, abajo: 8 });
   const BITS_ACCION = Object.freeze({ disparar: 1, especial: 2, cambiar_especial: 4 });
 
-  /** Aplica un frame de input a la simulación (lo llama el servidor justo antes de sim.tick()). */
+  /** Aplica un frame de input a la simulación (lo llama el servidor justo antes de sim.tick()).
+   *  En modo movimientoPorFrames además MUEVE la nave un paso, igual que la predicción del cliente. */
   function aplicarFrameSim(sim, rol, f) {
     const eventos = [];
     const j = sim.jugadores[rol];
+    if (sim.movimientoPorFrames) j.frames = f.seq - 1;           // el especial anclado cuenta desde este frame
     for (const tecla in BITS_TECLA) {
       const on = !!(f.mask & BITS_TECLA[tecla]);
       if (on !== j.teclas[tecla]) eventos.push(...sim.input(rol, on ? 'keydown' : 'keyup', tecla));
@@ -161,7 +163,17 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     for (const accion in BITS_ACCION) {
       if (f.acc & BITS_ACCION[accion]) eventos.push(...sim.input(rol, 'keydown', accion));
     }
+    if (sim.movimientoPorFrames) {
+      j.frames = f.seq;
+      if (!sim.terminado) pasoMovimiento(j, f.seq, factorLentitud(rol, j, sim.zonas));
+    }
     return eventos;
+  }
+
+  /** Saca de la cola del jugador los frames a aplicar este tick: normalmente 1; si la red lo atrasó y se
+   *  juntaron varios, hasta `max` (se pone al día sin saltarse ninguno). Cola vacía → [] (la nave se queda quieta). */
+  function tomarFrames(cola, max = 2) {
+    return cola.splice(0, Math.min(cola.length, max));
   }
 
   /*
@@ -181,6 +193,8 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       this.zonas = [];               // nubes del último snapshot (para el factor de lentitud)
       this.listo = false;            // true después del primer snapshot
       this.errX = 0; this.errY = 0;  // corrección visual que se apaga sola
+      this.diag = { snaps: 0, correcciones: 0, maxCorr: 0, ackSaltos: 0 };   // para depurar (?debug en la URL)
+      this._ackPrev = 0;
       this.px = 0; this.py = 0; this.pa = 0;   // posición del tick anterior (para interpolar el dibujo)
       this.j = {
         x: 0, y: 0, angulo: 0, anguloObjetivo: 0, vx: 0, vy: 0, moviendo: false,
@@ -203,7 +217,11 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       const f = { seq: ++this.seq, mask, acc, ancla };
       this.pendientes.push(f);
       if (this.pendientes.length > 180) this.pendientes.shift();   // ~3 s sin respuesta: no crecer sin límite
-      this.errX *= 0.9; this.errY *= 0.9;
+      // El error visual se apaga más lento cuanto más chico es: lo grande se corrige rápido (que no se note
+      // una nave desplazada), lo chico despacio (que no se note el ajuste).
+      const d = Math.hypot(this.errX, this.errY);
+      const k = d > 30 ? 0.80 : d > 8 ? 0.88 : 0.94;
+      this.errX = d < 0.05 ? 0 : this.errX * k; this.errY = d < 0.05 ? 0 : this.errY * k;
       if (this.listo) this._aplicar(f);
       return f;
     }
@@ -222,12 +240,20 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       this.px = j.x; this.py = j.y; this.pa = j.angulo;
       for (const f of this.pendientes) this._aplicar(f);
 
+      const dg = this.diag;
+      dg.snaps++;
+      if (ack - this._ackPrev !== 1) dg.ackSaltos++;     // el servidor no aplicó exactamente 1 frame desde el snapshot anterior (red irregular)
+      this._ackPrev = ack;
       if (habia) {
-        const ex = ox - j.x, ey = oy - j.y;
-        if (Math.abs(ex) > 100 || Math.abs(ey) > 100) { this.errX = this.errY = 0; }   // salto grande (borde, teletransporte): sin suavizar
-        else { this.errX += ex; this.errY += ey; }                                     // la imagen no pega un salto: se corrige en unos ticks
+        const ex = ox - j.x, ey = oy - j.y, d = Math.hypot(ex, ey);
+        if (d > 1) { dg.correcciones++; dg.maxCorr = Math.max(dg.maxCorr, d); }
+        if (d > 100) { this.errX = this.errY = 0; }              // salto grande (borde, teletransporte): sin suavizar
+        else if (d >= 0.3) { this.errX += ex; this.errY += ey; } // la imagen no pega un salto: se corrige en unos ticks (menos de 0.3 px no se ve)
       }
     }
+
+    /** Devuelve el diagnóstico acumulado y lo reinicia. */
+    diagTomar() { const d = this.diag; this.diag = { snaps: 0, correcciones: 0, maxCorr: 0, ackSaltos: 0 }; return d; }
 
     get anclada() { return this.seq + 1 < this.j.ancladaHasta; }
 
@@ -263,6 +289,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       espIdx: 0,                                                   // cuál de stats.especiales está seleccionado
       cargaMax: stats.especial ? aTicks(stats.especial.carga) : 0, // 0 = esta nave no tiene especial
       ancladaHasta: 0,                                             // tick hasta el que no puede moverse (algunos especiales)
+      frames: 0,                                                   // frames de input aplicados (solo en modo movimientoPorFrames)
     };
   }
 
@@ -278,6 +305,10 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     constructor(opts = {}) {
       this.random = opts.random || Math.random;
       this.ticks = 0;
+      // Con movimientoPorFrames el servidor mueve cada nave EXACTAMENTE una vez por frame de input recibido
+      // (ni repite ni se salta ninguno): la posición pasa a ser función pura de los frames, y la predicción
+      // del cliente la reproduce sin correcciones aunque la red tenga jitter. Los tests viejos usan el modo clásico.
+      this.movimientoPorFrames = !!opts.movimientoPorFrames;
       // Skins elegidas en el lobby ({ p1: 0, p2: 2 }) y la tabla de stats de cada skin
       const nSkins = (opts.stats && opts.stats.length) || 3;
       const valida = (s, def) => (Number.isInteger(s) && s >= 0 && s < nSkins ? s : def);
@@ -339,7 +370,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         case 'nube':            this._nube(rol, j, cfg);           ok = true; break;
       }
       // `inmovil` (ms): mientras dura, la nave no puede moverse (disparar y moverse a la vez no se puede)
-      if (ok && cfg.inmovil) j.ancladaHasta = this.ticks + aTicks(cfg.inmovil);
+      if (ok && cfg.inmovil) j.ancladaHasta = this._t(j) + aTicks(cfg.inmovil);
       return ok;
     }
 
@@ -504,6 +535,9 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       return eventos;
     }
 
+    /** Reloj de una nave: ticks del servidor (modo clásico) o frames aplicados (movimientoPorFrames). */
+    _t(j) { return this.movimientoPorFrames ? j.frames : this.ticks; }
+
     /** Avanza 1 tick (1/60 s). Devuelve la lista de eventos del tick. */
     tick() {
       const eventos = [];
@@ -529,7 +563,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         if (j.cargaMax && j.carga < j.cargaMax) j.carga++;
 
         // Movimiento (nubes enemigas, anclaje, giro, wraparound): mismo código que usa la predicción del cliente
-        pasoMovimiento(j, this.ticks, factorLentitud(rol, j, this.zonas));
+        if (!this.movimientoPorFrames) pasoMovimiento(j, this.ticks, factorLentitud(rol, j, this.zonas));   // (en modo frames lo hace aplicarFrameSim)
 
         if (j.invulnerable && this.ticks >= j.invulnerableHasta) j.invulnerable = false;
       }
@@ -613,8 +647,9 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     /** Estado serializable que se envía al invitado (y que usa el render del host). */
     snapshot() {
       const r = v => Math.round(v * 10) / 10;
+      const rp = v => Math.round(v * 1000) / 1000;      // posición: 3 decimales (con 1 decimal el redondeo puede cambiar el tick en que se da la vuelta por el borde)
       const sj = j => ({
-        x: r(j.x), y: r(j.y), angulo: r(j.angulo),
+        x: rp(j.x), y: rp(j.y), angulo: r(j.angulo),
         hp: j.hp,
         hpMax: j.hpMax,
         acelera: j.moviendo,
@@ -622,9 +657,9 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         invulnerable: j.invulnerable,
         carga: j.cargaMax ? Math.floor(100 * j.carga / j.cargaMax) / 100 : 0,   // 0…1 (1 = lista)
         esp: j.espIdx,                                                          // disparo cargado seleccionado
-        anclada: this.ticks < j.ancladaHasta,
+        anclada: this._t(j) < j.ancladaHasta,
         ao: r(j.anguloObjetivo),                                                // hacia dónde mira (lo usa la predicción)
-        ancla: Math.max(0, j.ancladaHasta - this.ticks),                        // ticks de inmovilidad que le quedan
+        ancla: Math.max(0, j.ancladaHasta - this._t(j)),                        // ticks de inmovilidad que le quedan
       });
       return {
         n: this.ticks,
@@ -736,6 +771,6 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
 
   return {
     CONST, STATS_BASE, DT_MS, aTicks, ArenaSim, BufferSnapshots, segmentosRayo, resolverStats,
-    pasoMovimiento, factorLentitud, BITS_TECLA, BITS_ACCION, aplicarFrameSim, Prediccion,
+    pasoMovimiento, factorLentitud, BITS_TECLA, BITS_ACCION, aplicarFrameSim, tomarFrames, Prediccion,
   };
 }));

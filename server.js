@@ -24,7 +24,7 @@ const path       = require('path');
 const { Server } = require('socket.io');
 
 // Núcleo compartido con el navegador (mismos archivos que carga la página)
-const { ArenaSim, DT_MS, aplicarFrameSim } = require('./public/arena-core.js');
+const { ArenaSim, DT_MS, aplicarFrameSim, tomarFrames } = require('./public/arena-core.js');
 const SKINS               = require('./public/skins.js');
 const STATS               = SKINS.map(s => s.stats);
 
@@ -32,7 +32,7 @@ const STATS               = SKINS.map(s => s.stats);
 const PORT              = process.env.PORT || 3000;
 const MAX_SALAS         = 200;     // tope de salas simultáneas (protege la memoria/CPU)
 const MAX_INPUTS_X_SEG  = 180;     // por jugador: el cliente manda 1 frame por tick (60/s); el resto es margen para ráfagas
-const COLA_MAX          = 3;       // frames de colchón por jugador; si se acumulan más (red con jitter) se saltan los viejos
+const COLA_TOPE         = 60;      // tope de frames pendientes por jugador (1 s); si se pasa, algo anda muy mal (se descartan los más viejos)
 const ENVIAR_CADA       = 1;       // ticks entre snapshots (1 = 60/s; 2 = 30/s usa la mitad de ancho de banda)
 const INTERVALO_MS      = 8;       // cada cuánto se revisa si toca avanzar la simulación
 
@@ -103,14 +103,14 @@ function detenerPartida(sala) {
   if (sala.timer) { clearInterval(sala.timer); sala.timer = null; }
 }
 
-// Saca el próximo frame de input del jugador (uno por tick). Si se acumularon más de COLA_MAX
-// se saltan los más viejos, conservando sus acciones puntuales (disparar, especial...).
-function siguienteFrame(sala, rol) {
-  const cola = sala.colas[rol];
-  while (cola.length > COLA_MAX) { cola[1].acc |= cola[0].acc; cola.shift(); }
-  const f = cola.shift();
-  if (f) sala.ack[rol] = f.seq;
-  return f;
+// Cada frame de input se aplica EXACTAMENTE una vez, en orden: normalmente 1 por tick; si la red del
+// jugador se atrasó y se juntaron varios, hasta 2 por tick para ponerse al día; si no llegó ninguno, la
+// nave se queda quieta ese tick. Así la posición en el servidor es función de los frames y la predicción
+// del cliente la reproduce sin correcciones, aunque haya jitter.
+function framesDelTick(sala, rol) {
+  const frames = tomarFrames(sala.colas[rol]);
+  if (frames.length) sala.ack[rol] = frames[frames.length - 1].seq;
+  return frames;
 }
 
 function iniciarPartida(sala) {
@@ -119,6 +119,7 @@ function iniciarPartida(sala) {
   sala.sim = new ArenaSim({
     skins: { p1: sala.skinP1, p2: sala.skinP2 },
     stats: STATS,
+    movimientoPorFrames: true,        // cada nave se mueve exactamente 1 paso por frame de input (ver framesDelTick)
   });
 
   let ultimo = performance.now();
@@ -135,8 +136,7 @@ function iniciarPartida(sala) {
     let ticks = 0;
     while (acum >= DT_MS && !sim.terminado) {
       for (const rol of ['p1', 'p2']) {
-        const f = siguienteFrame(sala, rol);
-        if (f) eventos.push(...aplicarFrameSim(sim, rol, f));   // sin frame nuevo (red lenta): la nave sigue como estaba
+        for (const f of framesDelTick(sala, rol)) eventos.push(...aplicarFrameSim(sim, rol, f));
       }
       eventos.push(...sim.tick());
       acum -= DT_MS;
@@ -247,7 +247,10 @@ io.on('connection', socket => {
     const ultimo = cola.length ? cola[cola.length - 1].seq : sala.ack[rol];
     if (seq <= ultimo) return;                                  // duplicado o desordenado
     cola.push({ seq, mask: mask & 15, acc: acc & 7 });
-    if (cola.length > 60) cola.splice(0, cola.length - 60);     // tope absoluto
+    if (cola.length > COLA_TOPE) {                              // tope absoluto: se descartan los más viejos sin perder sus acciones
+      const sobra = cola.splice(0, cola.length - COLA_TOPE);
+      for (const g of sobra) cola[0].acc |= g.acc;
+    }
   });
 
   // ── Desconexión ────────────────────────────────────────────────────────────
