@@ -32,8 +32,8 @@ SKINS — para cambiar las naves, edita SOLO este arreglo.
     // Toxic Worm — cohete: lenta y resistente, proyectil lento pero pega doble. Especial: nube tóxica
     { nombre: 'Toxic Worm', nave: 'rocket_ship.png', destruida: 'rocket_ship_d.png', fuego: 'destello_rosa.png',  disparo: 'rocket.png', color: '#ff4fa8', disparoTam: 80,
       stats: { velocidad: 3.6, velDisparo: 8,  cadencia: 600, vida: 6, danio: 2,
-               especial: { tipo: 'nube', nombre: 'Nube tóxica', desc: 'Deja una nube que ralentiza y envenena al rival que entre.',
-                           carga: 5000, radio: 110, duracion: 60000, danio: 1, intervalo: 800, lentitud: 0.7,
+               especial: { tipo: 'nube', nombre: 'Nube tóxica', desc: 'Deja una nube (hasta 3 a la vez) que ralentiza y envenena al rival que entre.',
+                           carga: 5000, maxNubes: 3, radio: 110, duracion: 60000, danio: 1, intervalo: 800, lentitud: 0.7,
                            sprite: 'nube_toxica.png', icono: 'rocket_a.png' } } },
   ];
 }));

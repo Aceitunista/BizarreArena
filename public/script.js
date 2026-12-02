@@ -187,7 +187,6 @@ const COLOR_TINTE  = '#ffd21f';
 let nombres        = { p1: 'P1', p2: 'P2' };
 let buffer         = null;     // BufferSnapshots (estados que manda el servidor)
 let pred           = null;     // Prediccion (nave propia, simulada localmente)
-let ultimoSnap     = null;     // último snapshot recibido (para predecir el anclaje de los especiales)
 let juegoIniciado  = false;
 let juegoTerminado = false;
 
@@ -246,6 +245,20 @@ let skinElegida = leerNaveGuardada();
 // Precargar imágenes para que no aparezcan "de golpe" al empezar la partida
 skins.forEach(s => [s.nave, s.destruida, s.fuego, s.disparo].forEach(src => { new Image().src = src; }));
 
+// Icono de una habilidad en el menú: su sprite (icono, o el sprite del disparo si no tiene icono).
+// Si no hay imagen o no carga, queda el ⚡ de siempre.
+function iconoEspecialMenu(cfg) {
+  const emoji = () => { const e = document.createElement('span'); e.className = 'especial-menu-emoji'; e.textContent = '⚡'; return e; };
+  const src = cfg.icono || cfg.sprite;
+  if (!src) return emoji();
+  const img = document.createElement('img');
+  img.className = 'especial-icono-menu';
+  img.alt = '';
+  img.onerror = () => img.replaceWith(emoji());
+  img.src = src;
+  return img;
+}
+
 function renderSelectorNave() {
   const s = skins[skinElegida];
   const img = $('nave-img');
@@ -255,7 +268,10 @@ function renderSelectorNave() {
   const esps = espsDe(skinElegida);
   const lineas = esps.map(c => {
     const d = document.createElement('div');
-    d.textContent = `⚡ ${c.nombre || s.especialNombre || 'Especial'}: ${c.desc || s.especialDesc || ''}`;
+    d.className = 'especial-linea';
+    const texto = document.createElement('span');
+    texto.textContent = `${c.nombre || s.especialNombre || 'Especial'}: ${c.desc || s.especialDesc || ''}`;
+    d.append(iconoEspecialMenu(c), texto);
     return d;
   });
   if (esps.length > 1) {
@@ -381,6 +397,7 @@ socket.on('partida_iniciada', ({ rol, nombres: n, skins: elegidas }) => {
   // Se dibuja con ~2 ticks de retraso para absorber el jitter de la red
   buffer = new BufferSnapshots({ delayMs: 35 });
   pred   = new Prediccion(rol, STATS_SKINS[sel[rol]]);
+  disparoHeld = false;
   ultimoFrame = performance.now(); acumTick = 0;
 
   juegoIniciado = true;
@@ -396,7 +413,6 @@ socket.on('sync_estado', snap => {
   if (!juegoIniciado || juegoTerminado) return;
   buffer.empujar(snap, performance.now());
   pred.reconciliar(snap);
-  ultimoSnap = snap;
   aplicarDiscretos(snap);
 });
 socket.on('game_event', ev => { if (juegoIniciado) reproducirEvento(ev); });
@@ -605,7 +621,11 @@ function sincronizarZonas(lista) {
   lista = lista || [];
   const activos = new Set(lista.map(z => z.id));
   for (const [id, el] of zonasDOM) {
-    if (!activos.has(id)) { el.remove(); zonasDOM.delete(id); }
+    if (!activos.has(id)) {            // se disipa con un fundido (p. ej. la nube más vieja al lanzar una nueva con el tope lleno)
+      el.style.transition = 'opacity 0.35s'; el.style.opacity = '0';
+      setTimeout(() => el.remove(), 350);
+      zonasDOM.delete(id);
+    }
   }
   for (const z of lista) {
     let el = zonasDOM.get(z.id);
@@ -929,19 +949,18 @@ if (location.search.includes('debug')) {
 }
 
 function generarFrame() {
+  // Fuego continuo: mientras la tecla siga apretada se pide un disparo en CADA frame (el servidor aplica la
+  // cadencia). Antes dependía del auto-repeat del teclado, que se corta al apretar otra tecla (por ejemplo,
+  // una de movimiento): por eso moverse interrumpía el disparo.
+  if (disparoHeld) accionesPend |= BITS_ACCION.disparar;
   let mask = 0;
   for (const t in BITS_TECLA) if (teclasLocal[t]) mask |= BITS_TECLA[t];
   const acc = accionesPend; accionesPend = 0;
-
-  // Especiales que dejan la nave quieta (inmovil): se predice el anclaje solo si la barra ya estaba llena
-  let ancla = 0;
-  if (acc & BITS_ACCION.especial && ultimoSnap) {
-    const mio = ultimoSnap[miRol], cfg = espCfg(mio.skinActual, mio.esp);
-    if (cfg && cfg.inmovil && mio.carga >= 1) { ancla = aTicks(cfg.inmovil); mio.carga = 0; }
-  }
-  const f = pred.nuevoFrame(mask, acc, ancla);
+  const f = pred.nuevoFrame(mask, acc);        // (la predicción del anclaje de los especiales vive en Prediccion)
   socket.emit('f', f.seq, f.mask, f.acc);
 }
+
+let disparoHeld = false;                       // fuego continuo (barra espaciadora o botón de disparo apretado)
 
 // WASD y flechas hacen lo mismo. Se recuerda qué teclas físicas están apretadas
 // para que soltar una (p. ej. W) no corte el movimiento si la otra (↑) sigue apretada.
@@ -967,7 +986,7 @@ window.addEventListener('keydown', e => {
     }
     return;
   }
-  if (key === ' ')     { enviarInput('keydown', 'disparar'); return; }      // mantener = fuego continuo
+  if (key === ' ')     { disparoHeld = true; enviarInput('keydown', 'disparar'); return; }   // mantener = fuego continuo
   if ((key === 'e' || key === 'shift') && !e.repeat) { enviarInput('keydown', 'especial'); return; }   // disparo cargado
   if (key === 'q' && !e.repeat) { enviarInput('keydown', 'cambiar_especial'); return; }                // cambiar de habilidad
 });
@@ -979,12 +998,14 @@ window.addEventListener('keyup', e => {
     teclasFisicas.delete(key);
     if (!accionPresionada(MOVIMIENTO[key])) enviarInput('keyup', MOVIMIENTO[key]);
   }
+  if (key === ' ') disparoHeld = false;
 });
 
 // Si la ventana pierde el foco con una tecla apretada, nunca llega el keyup:
 // soltar todo para que la nave no quede acelerando/girando sola.
 function soltarTodo() {
   teclasFisicas.clear();
+  disparoHeld = false;
   ['izq', 'der', 'arriba', 'abajo'].forEach(t => enviarInput('keyup', t));
 }
 window.addEventListener('blur', soltarTodo);
@@ -1103,7 +1124,11 @@ JOYSTICK MÓVIL VINTAGE — envía inputs igual que el teclado
     e.preventDefault();
     enviarInput('keydown', tecla);
   }, { passive: false });
-  tocar(btnFire,  'disparar');
+  // Botón de disparo: mantenerlo apretado = fuego continuo
+  btnFire.addEventListener('touchstart', e => { e.preventDefault(); disparoHeld = true; enviarInput('keydown', 'disparar'); }, { passive: false });
+  const soltarFuego = () => { disparoHeld = false; };
+  btnFire.addEventListener('touchend', soltarFuego, { passive: true });
+  btnFire.addEventListener('touchcancel', soltarFuego, { passive: true });
   tocar($('btn-special'), 'especial');
   tocar($('btn-swap'), 'cambiar_especial');
 

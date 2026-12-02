@@ -1,6 +1,9 @@
-const { ArenaSim, segmentosRayo, CONST } = require('./arena-core.js');
-const skins = require('./skins.js');
+const { ArenaSim, segmentosRayo, CONST, aTicks } = require('./public/arena-core.js');
+const skins = require('./public/skins.js');
 const stats = skins.map(s => s.stats);
+// Valores de skins.js: los tests los leen de ahí para no quedar desactualizados cuando se retoquen las naves
+const NUBE = skins[2].stats.especial;
+const PROY_LASER = skins[1].stats.especiales[1];
 let fallos = 0;
 const ok = (c, m) => { console.log((c ? '✔ ' : '✘ ') + m); if (!c) fallos++; };
 const nuevo = (s1, s2) => new ArenaSim({ stats, skins: { p1: s1, p2: s2 } });
@@ -87,15 +90,15 @@ const avanzar = (sim, n) => { const ev = []; for (let i = 0; i < n; i++) ev.push
   const x0 = sim.jugadores.p2.x;
   avanzar(sim, 10);
   const dx = sim.jugadores.p2.x - x0;
-  ok(Math.abs(dx - 10 * 5.6 * 0.55) < 0.01, `rival más lento dentro (${dx.toFixed(1)} px en 10 ticks)`);
+  ok(Math.abs(dx - 10 * 5.6 * NUBE.lentitud) < 0.01, `rival más lento dentro (${dx.toFixed(1)} px en 10 ticks)`);
   ok(sim.jugadores.p2.hp === hp2 - 1, 'veneno: -1 al entrar');
   ok(sim.jugadores.p1.hp === hp1, 'el dueño no sufre daño');
   sim.input('p2', 'keyup', 'der');
   sim.jugadores.p2.x = 1100;                      // sale de la nube
   avanzar(sim, 60);
   ok(sim.jugadores.p2.hp === hp2 - 1, 'fuera de la nube ya no hay más daño');
-  avanzar(sim, 400);
-  ok(sim.snapshot().zonas.length === 0, 'la nube se disipa a los 6 s');
+  avanzar(sim, aTicks(NUBE.duracion));
+  ok(sim.snapshot().zonas.length === 0, `la nube se disipa al terminar su duración (${NUBE.duracion / 1000} s)`);
 }
 // ── Cambio de habilidad (Q) ─────────────────────────────
 {
@@ -156,8 +159,8 @@ const avanzar = (sim, n) => { const ev = []; for (let i = 0; i < n; i++) ev.push
   }
   ok(vuelta, 'al salirse de la arena reaparece del otro lado');
   ok(sim.proyectiles.includes(p), 'sigue vivo después de ~4 s (el láser dura 0,35 s)');
-  avanzar(sim, 120);
-  ok(!sim.proyectiles.includes(p) && sim.jugadores.p2.hp === hp0, 'se acaba a los 5 s sin haber tocado a nadie');
+  avanzar(sim, aTicks(PROY_LASER.duracion));
+  ok(!sim.proyectiles.includes(p) && sim.jugadores.p2.hp === hp0, `se acaba a los ${PROY_LASER.duracion / 1000} s sin haber tocado a nadie`);
 }
 {
   // pega 2 y desaparece
@@ -185,7 +188,7 @@ const avanzar = (sim, n) => { const ev = []; for (let i = 0; i < n; i++) ev.push
 
 // ── Interpolación del cliente con proyectiles que cruzan el borde ──
 {
-  const { BufferSnapshots, DT_MS } = require('./arena-core.js');
+  const { BufferSnapshots, DT_MS } = require('./public/arena-core.js');
   const base = { p1: {x:0,y:0,angulo:0}, p2: {x:0,y:0,angulo:0}, item: null, rayos: [], zonas: [] };
   const A = { ...base, n: 1, proyectiles: [{ id: 7, x: 1275, y: 100, angulo: 90 }] };
   const B = { ...base, n: 2, proyectiles: [{ id: 7, x: 5,    y: 100, angulo: 90 }] };

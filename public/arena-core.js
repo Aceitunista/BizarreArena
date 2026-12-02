@@ -25,6 +25,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     ITEM_INTERVALO: 8000,    // ms entre spawns
     ITEM_DURACION: 12000,    // ms hasta autodestruirse
     ITEM_MARGEN: 80,
+    ESPECIAL_BUFFER: 400,    // ms: si se aprieta el especial cuando a la barra le falta menos que esto, la pulsación se guarda y dispara al llenarse
     TICK_RATE: 60,
   });
   const DT_MS = 1000 / CONST.TICK_RATE;
@@ -195,6 +196,9 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       this.errX = 0; this.errY = 0;  // corrección visual que se apaga sola
       this.diag = { snaps: 0, correcciones: 0, maxCorr: 0, ackSaltos: 0 };   // para depurar (?debug en la URL)
       this._ackPrev = 0;
+      this.snap = null;              // último snapshot reconciliado
+      this.espera = null;            // especial guardado que se espera que dispare: { seq (frame en que empieza el anclaje), ancla }
+      this.espBloqueo = 0;           // mientras el servidor no confirme este frame, no se vuelve a predecir otro especial
       this.px = 0; this.py = 0; this.pa = 0;   // posición del tick anterior (para interpolar el dibujo)
       this.j = {
         x: 0, y: 0, angulo: 0, anguloObjetivo: 0, vx: 0, vy: 0, moviendo: false,
@@ -213,7 +217,8 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     }
 
     /** Crea el siguiente frame, lo aplica ya a la nave local y lo devuelve (hay que mandarlo al servidor). */
-    nuevoFrame(mask, acc, ancla = 0) {
+    nuevoFrame(mask, acc, ancla) {
+      if (ancla === undefined || ancla === null) ancla = this._predecirAncla(acc, this.seq + 1);
       const f = { seq: ++this.seq, mask, acc, ancla };
       this.pendientes.push(f);
       if (this.pendientes.length > 180) this.pendientes.shift();   // ~3 s sin respuesta: no crecer sin límite
@@ -226,6 +231,32 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       return f;
     }
 
+    // Los especiales con `inmovil` dejan la nave quieta un rato. Para no moverse de más mientras llega la
+    // confirmación, el cliente predice ese anclaje: al apretar con la barra llena (arranca ya) o con la
+    // pulsación guardada (arranca en el frame en que el servidor calcula que se llena la barra).
+    _predecirAncla(acc, seq) {
+      if (acc & BITS_ACCION.cambiar_especial) this.espera = null;
+      const snap = this.snap, s = snap && snap[this.rol];
+      if (!s) return 0;
+      const cfg = this.j.stats.especiales && this.j.stats.especiales[s.esp];
+      if (!cfg || !cfg.inmovil) return 0;
+      if (this.espera) {
+        const e = this.espera;
+        if (seq >= e.seq) this.espera = null;
+        return seq === e.seq ? e.ancla : 0;
+      }
+      const ackSnap = snap.ack ? snap.ack[this.rol] : 0;
+      if (!(acc & BITS_ACCION.especial) || ackSnap < this.espBloqueo) return 0;
+      const faltan = s.faltan - (seq - 1 - ackSnap);       // ticks que le faltarán a la barra cuando el servidor procese este frame
+      if (faltan <= 0) { this.espBloqueo = seq; return aTicks(cfg.inmovil); }
+      if (faltan <= aTicks(CONST.ESPECIAL_BUFFER)) {
+        const seqLleno = ackSnap + s.faltan;               // frame que el servidor está aplicando cuando la barra se llena
+        this.espBloqueo = seqLleno;
+        this.espera = { seq: seqLleno + 1, ancla: aTicks(cfg.inmovil) };
+      }
+      return 0;
+    }
+
     /** Llamar con cada snapshot del servidor. */
     reconciliar(snap) {
       const s = snap[this.rol], ack = snap.ack ? snap.ack[this.rol] : 0;
@@ -236,6 +267,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       j.x = s.x; j.y = s.y; j.angulo = s.angulo; j.anguloObjetivo = s.ao;
       j.ancladaHasta = ack + (s.ancla || 0);
       this.zonas = snap.zonas || [];
+      this.snap = snap;
       this.listo = true;
       this.px = j.x; this.py = j.y; this.pa = j.angulo;
       for (const f of this.pendientes) this._aplicar(f);
@@ -290,6 +322,8 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
       cargaMax: stats.especial ? aTicks(stats.especial.carga) : 0, // 0 = esta nave no tiene especial
       ancladaHasta: 0,                                             // tick hasta el que no puede moverse (algunos especiales)
       frames: 0,                                                   // frames de input aplicados (solo en modo movimientoPorFrames)
+      proxVeneno: 0,                                               // tick desde el que puede volver a recibir veneno de una nube
+      especialGuardado: false,                                     // pulsación del especial guardada: dispara apenas se llene la barra
     };
   }
 
@@ -464,7 +498,14 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
     // Nube en el lugar donde está la nave: ralentiza y envenena al RIVAL que entre.
     _nube(rol, j, cfg) {
       const dur = aTicks(cfg.duracion ?? 6000);
-      this.zonas = this.zonas.filter(z => z.ownerRol !== rol);   // una sola nube por jugador
+      // Varias nubes a la vez: cfg.maxNubes (por defecto 1). Al pasarse del tope desaparece la más vieja.
+      const max = Math.max(1, cfg.maxNubes ?? 1);
+      const propias = this.zonas.filter(z => z.ownerRol === rol);          // en orden de creación
+      const sobran = propias.length - (max - 1);
+      if (sobran > 0) {
+        const fuera = new Set(propias.slice(0, sobran));
+        this.zonas = this.zonas.filter(z => !fuera.has(z));
+      }
       this.zonas.push({
         id: this.proximoZonaId++,
         ownerRol: rol,
@@ -477,7 +518,6 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         esp: j.espIdx,
         expira: this.ticks + dur,
         duracion: dur,
-        proxDano: 0,
       });
     }
 
@@ -512,16 +552,22 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         }
 
         // Disparo cargado: solo si la barra está llena (se llena sola con el tiempo)
-        if (tecla === 'especial' && j.cargaMax > 0 && j.carga >= j.cargaMax) {
-          const tipo = j.stats.especiales[j.espIdx].tipo;
-          if (this._lanzarEspecial(rol, j)) {
-            j.carga = 0;
-            eventos.push({ tipo: 'evento_especial', playerId: rol, especial: tipo });
+        if (tecla === 'especial' && j.cargaMax > 0) {
+          if (j.carga >= j.cargaMax) {
+            const tipo = j.stats.especiales[j.espIdx].tipo;
+            if (this._lanzarEspecial(rol, j)) {
+              j.carga = 0;
+              eventos.push({ tipo: 'evento_especial', playerId: rol, especial: tipo });
+            }
+          } else if (j.cargaMax - j.carga <= aTicks(CONST.ESPECIAL_BUFFER)) {
+            // Casi lista: se guarda la pulsación y dispara sola apenas se llene (ver tick). Si falta más, se ignora.
+            j.especialGuardado = true;
           }
         }
 
         // Cambiar de disparo cargado (solo naves con más de uno)
         if (tecla === 'cambiar_especial' && this._cambiarEspecial(rol, j)) {
+          j.especialGuardado = false;                 // cambió de habilidad: la pulsación guardada era de la otra
           eventos.push({ tipo: 'evento_cambio_especial', playerId: rol, esp: j.espIdx });
         }
       }
@@ -561,6 +607,14 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
 
         // Barra del disparo cargado
         if (j.cargaMax && j.carga < j.cargaMax) j.carga++;
+        if (j.especialGuardado && j.carga >= j.cargaMax) {            // el especial que se había guardado: sale ahora
+          j.especialGuardado = false;
+          const tipo = j.stats.especiales[j.espIdx].tipo;
+          if (this._lanzarEspecial(rol, j)) {
+            j.carga = 0;
+            eventos.push({ tipo: 'evento_especial', playerId: rol, especial: tipo });
+          }
+        }
 
         // Movimiento (nubes enemigas, anclaje, giro, wraparound): mismo código que usa la predicción del cliente
         if (!this.movimientoPorFrames) pasoMovimiento(j, this.ticks, factorLentitud(rol, j, this.zonas));   // (en modo frames lo hace aplicarFrameSim)
@@ -609,13 +663,15 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
           this._danar(rolDef, r.danio, eventos);
         }
       }
-      for (const z of this.zonas) {
-        const rolDef = z.ownerRol === 'p1' ? 'p2' : 'p1';
+      // Veneno: una "mordida" cada `intervalo` ticks mientras el rival esté dentro de ALGUNA nube enemiga.
+      // El cooldown es del jugador, no de cada nube: si varias se superponen no se acumula el daño.
+      for (const rolDef of ['p1', 'p2']) {
         const def = this.jugadores[rolDef];
-        if (def.hp <= 0 || this.ticks < z.proxDano) continue;
-        if (Math.hypot(def.x - z.x, def.y - z.y) < z.radio) {
+        if (def.hp <= 0 || this.ticks < def.proxVeneno) continue;
+        const z = this.zonas.find(q => q.ownerRol !== rolDef && Math.hypot(def.x - q.x, def.y - q.y) < q.radio);
+        if (z) {
           this._danar(rolDef, z.danio, eventos, false);          // el veneno no da invulnerabilidad
-          z.proxDano = this.ticks + z.intervalo;
+          def.proxVeneno = this.ticks + z.intervalo;
         }
       }
 
@@ -659,6 +715,7 @@ Funciona tanto en el navegador (window.ArenaCore) como en Node (require).
         esp: j.espIdx,                                                          // disparo cargado seleccionado
         anclada: this._t(j) < j.ancladaHasta,
         ao: r(j.anguloObjetivo),                                                // hacia dónde mira (lo usa la predicción)
+        faltan: j.cargaMax ? Math.max(0, j.cargaMax - j.carga) : 0,               // ticks que le faltan a la barra (la predicción lo usa)
         ancla: Math.max(0, j.ancladaHasta - this._t(j)),                        // ticks de inmovilidad que le quedan
       });
       return {

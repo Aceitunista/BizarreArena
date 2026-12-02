@@ -652,6 +652,11 @@ body::after {
 }
 .carga-barra.lista + .especial-nombre { opacity: 1; color: var(--oro-palido); }
 
+/* Habilidades en el selector del lobby: sprite a la izquierda, texto a la derecha */
+.especial-linea { display: flex; align-items: center; gap: 10px; text-align: left; margin: 6px 0; }
+.especial-icono-menu { height: 34px; width: auto; max-width: 48px; object-fit: contain; flex: none; }
+.especial-menu-emoji { flex: none; width: 34px; text-align: center; font-size: 1.3em; }
+
 /* Texto del especial en el selector del lobby */
 #nave-especial {
   margin-top: 10px;
